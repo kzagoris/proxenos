@@ -17,6 +17,7 @@ dependencies {
   implementation(libs.compose.desktop)
   implementation(libs.compose.material3)
   implementation(libs.compose.components.resources)
+  implementation(libs.compose.ui.tooling.preview)
   // The desktop portal folder chooser (GUI-SPEC §7); the Root field remains editable.
   implementation(libs.filekit.dialogs)
   // The portal's live light/dark (GUI-SPEC §8).
