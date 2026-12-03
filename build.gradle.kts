@@ -133,7 +133,7 @@ val jreModules = listOf(
   "jdk.net", "jdk.security.auth", "jdk.unsupported",
 )
 val jlinkOutput = layout.buildDirectory.dir("jlink/jre")
-val jlink by tasks.registering(Exec::class) {
+val jlink = tasks.register<Exec>("jlink") {
   val jlinkExecutable = javaToolchains.launcherFor {
     languageVersion = JavaLanguageVersion.of(libs.versions.jdk.get().toInt())
   }.map { it.metadata.installationPath.file("bin/jlink").asFile.path }

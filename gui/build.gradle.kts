@@ -73,9 +73,11 @@ distributions {
       }
       into("lib") {
         from(tasks.jar)
-        val installedJars = runtimeJars.get()
+        // A provider, not its value: resolving here would freeze the attribute schema before
+        // Compose Hot Reload registers its rules after evaluation.
+        val installedJars = runtimeJars
         from(configurations.runtimeClasspath) {
-          eachFile { name = installedJars.getValue(file) }
+          eachFile { name = installedJars.get().getValue(file) }
         }
       }
     }
