@@ -46,7 +46,7 @@ class TunnelClientInstallTest {
     val installer = install()
 
     assertEquals(0, installer.exitCode, installer.said)
-    val found = sourceConfiguration(environment()).config.tunnelExecutable
+    val found = sourceConfiguration(environment()).config.tunnelExecutable!!
     assertEquals(home.resolve(".local/state/proxenos/tools/tunnel-client"), found)
     assertEquals("tunnel-client $VERSION", outputOf(found))
   }

@@ -1,6 +1,16 @@
 # Installing Proxenos
 
-From nothing to ChatGPT answering its first call on this machine. Linux only.
+From nothing to ChatGPT and/or Gemini Chat answering its first call on this machine. Linux only.
+
+## Choose your client
+
+Proxenos can serve **ChatGPT**, **Gemini Chat**, or **both concurrently** from one Runtime:
+
+- **ChatGPT** — uses the OpenAI Secure MCP Tunnel (`tunnel-client` + `$XDG_CONFIG_HOME/proxenos/credentials`). Follow steps 1–8 below.
+- **Gemini Chat** — uses a dedicated local Unix socket behind an operator-managed HTTPS gateway (no OpenAI credentials or `tunnel-client` required for a Gemini-only installation). Follow steps 1–3 below, then [docs/GEMINI_GATEWAY.md](GEMINI_GATEWAY.md) and **Connecting Gemini Chat** below.
+- **Both** — configure OpenAI in steps 4–8 and add the Gemini gateway settings from [docs/GEMINI_GATEWAY.md](GEMINI_GATEWAY.md) to `config.toml`. Both clients share one Workspace registry, Access Levels, and Activity history.
+
+In the desktop app (`bin/gui`), Step 1 of the guided setup wizard lets you pick **ChatGPT**, **Gemini**, or **Both**.
 
 The distribution is one directory tree. Every path below that starts with `bin/` or `docs/` is
 inside it, which these instructions put at `~/.local/opt/proxenos/`:

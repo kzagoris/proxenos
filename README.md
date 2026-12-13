@@ -5,9 +5,9 @@
 *Proxenos for ChatGPT.* In ancient Greece a *proxenos* was a citizen who hosted and acted for a
 foreign city's envoys; this one hosts ChatGPT on your machine.
 
-Connect ChatGPT to selected directories on your Linux machine. Proxenos lets ChatGPT read files, search code, inspect Git changes, edit files, and run commands according to the access level you choose for each workspace.
+Connect ChatGPT and/or Gemini Chat to selected directories on your Linux machine. Proxenos lets them read files, search code, inspect Git changes, edit files, and run commands according to the access level you choose for each workspace.
 
-A desktop app and a terminal dashboard manage your workspaces and show what ChatGPT does in them. A separate Runtime answers tool calls through the **OpenAI Secure MCP Tunnel** and continues running when you close either one.
+A desktop app and a terminal dashboard manage your workspaces and show what each client does in them. A separate Runtime answers ChatGPT tool calls through the **OpenAI Secure MCP Tunnel** and (optionally) Gemini Chat tool calls through a local operator-managed HTTPS gateway Unix socket, and continues running when you close either frontend. See [installation instructions](docs/INSTALL.md) and [Gemini gateway setup](docs/GEMINI_GATEWAY.md).
 
 https://github.com/user-attachments/assets/53cd51ca-2e73-4c89-89e5-fea6162e4fff
 

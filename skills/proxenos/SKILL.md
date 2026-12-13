@@ -1,15 +1,16 @@
 ---
 name: proxenos
-description: Proxenos (Linux) lets ChatGPT read, edit and run commands in chosen local directories. Use to install, set up, upgrade, fix or remove it, or when the user wants ChatGPT to reach files on this machine.
+description: Proxenos (Linux) lets ChatGPT and/or Gemini Chat read, edit and run commands in chosen local directories. Use to install, set up, upgrade, fix or remove it, or when the user wants ChatGPT or Gemini to reach files on this machine.
 ---
 
 # Proxenos
 
 Proxenos runs a background **Runtime** that answers ChatGPT's tool calls through the OpenAI
-Secure MCP Tunnel. Each registered **Workspace** (one local directory, its **Root**) has one
-**Access Level**: None, Read, Write or Command. The desktop app (`bin/gui`, x86_64 only) and the
-terminal dashboard (`bin/tui`) manage it. Use these terms with the user: they are the words the
-app shows.
+Secure MCP Tunnel and/or Gemini Chat's tool calls through a local operator-managed HTTPS gateway
+Unix socket (both can run concurrently, or Gemini-only without OpenAI credentials). Each registered
+**Workspace** (one local directory, its **Root**) has one **Access Level**: None, Read, Write or
+Command. The desktop app (`bin/gui`, x86_64 only) and the terminal dashboard (`bin/tui`) manage it.
+Use these terms with the user: they are the words the app shows.
 
 You do the machine's side of the work. The user does what only an account holder can: the OpenAI
 Platform dashboard, the runtime key, the ChatGPT plugin form, and every Access Level above Read.
@@ -34,11 +35,12 @@ Each phase reaches a **hand-off**: tell the user exactly what to do next, then w
 ## Look before acting
 
 `bin/tui status --json` (under `~/.local/opt/proxenos/`) is the one reading of where things
-stand. Run it at the start of every phase and after each step: it never starts or changes
-anything. Its `requirements` list what this machine still lacks, each with `words` saying what
-to do. When `runtime` is `absent`, `tunnel`, `connector`, `runningOperations` and `workspaces`
-are `null`: unknown, not empty. `bin/tui check` prints the requirements as lines and exits
-non-zero unless all are met.
+stand (version 2). Run it at the start of every phase and after each step: it never starts or
+changes anything. Its `requirements` list what this machine still lacks, each with `words` saying
+what to do. When `runtime` is `absent`, `openaiConfigured`, `tunnel`, `connector`, `gemini`,
+`runningOperations` and `workspaces` are `null`: unknown, not empty. On a running Gemini-only
+Runtime, `openaiConfigured` is `false` and `tunnel` and `connector` are `null`. `bin/tui check`
+prints the requirements as lines and exits non-zero unless all are met.
 
 If `bin/tui` is missing, start with the install phase. If it fails to run, see
 [troubleshoot.md](references/troubleshoot.md#bintui-will-not-run).

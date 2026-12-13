@@ -4,6 +4,7 @@ import io.github.kzagoris.proxenos.control.ConfigRefused
 import io.github.kzagoris.proxenos.control.ControlSocket
 import io.github.kzagoris.proxenos.control.NotSent
 import io.github.kzagoris.proxenos.coreapi.ManagementAct
+import io.github.kzagoris.proxenos.coreapi.Origin
 import io.github.kzagoris.proxenos.coreapi.WorkspaceManagement
 import io.github.kzagoris.proxenos.frontend.Attachment
 import io.github.kzagoris.proxenos.frontend.LocalSetup
@@ -48,8 +49,9 @@ fun main(args: Array<String>) {
     "stop" -> exitProcess(stop(attachment.management))
     "status" -> exitProcess(runBlocking { status(attachment, local, launcher, System.out) })
     "check" -> exitProcess(check(local, launcher, System.out))
-    "await-listing" -> exitProcess(runBlocking { awaitListing(attachment, options.operand!!, options.timeout, System.out) })
+    "await-listing" -> exitProcess(runBlocking { awaitListing(attachment, options.operand!!, options.timeout, System.out, options.origin) })
     "register" -> exitProcess(runBlocking { register(attachment, options.operand!!, options.name, System.out) })
+    "gemini" -> exitProcess(runBlocking { geminiCommand(attachment, options.operand!!, options.confirm, System.out) })
     null -> if (options.dump) exitProcess(dump(attachment, options)) else interactive(attachment)
   }
 }
@@ -150,11 +152,13 @@ private data class Options(
   val name: String? = null,
   val json: Boolean = false,
   val timeout: Duration = 5.minutes,
+  val origin: Origin = Origin.ChatGpt,
+  val confirm: Boolean = false,
 ) {
   companion object {
-    /** The one positional argument the two commands that take one are given; anything else is a mistake. */
+    /** The one positional argument the commands that take one are given; anything else is a mistake. */
     private fun unexpected(argument: String, options: Options): Options =
-      if (options.command in listOf("await-listing", "register") && options.operand == null && !argument.startsWith("--")) options.copy(operand = argument)
+      if (options.command in listOf("await-listing", "register", "gemini") && options.operand == null && !argument.startsWith("--")) options.copy(operand = argument)
       else throw IllegalArgumentException("Unexpected argument: $argument")
 
     fun parse(args: List<String>): Options {
@@ -164,10 +168,19 @@ private data class Options(
       fun number(flag: String): Int = value(flag).toIntOrNull()?.takeIf { it > 0 } ?: throw IllegalArgumentException("$flag needs a positive number.")
       while (rest.hasNext()) {
         options = when (val argument = rest.next()) {
-          "start", "stop", "status", "check", "await-listing", "register" ->
+          "start", "stop", "status", "check", "await-listing", "register", "gemini" ->
             if (options.command == null) options.copy(command = argument) else unexpected(argument, options)
           "--name" -> options.copy(name = value(argument))
           "--json" -> options.copy(json = true)
+          "--confirm" -> options.copy(confirm = true)
+          "--origin" -> {
+            val parsed = when (value(argument).lowercase()) {
+              "chatgpt" -> Origin.ChatGpt
+              "gemini" -> Origin.Gemini
+              else -> throw IllegalArgumentException("--origin must be 'chatgpt' or 'gemini'.")
+            }
+            options.copy(origin = parsed)
+          }
           "--timeout" -> options.copy(timeout = number(argument).seconds)
           "--dump" -> options.copy(dump = true)
           "--frames" -> options.copy(frames = number(argument))
@@ -180,6 +193,7 @@ private data class Options(
       when (options.command) {
         "await-listing" -> options.operand ?: throw IllegalArgumentException("Name the Workspace to wait on.")
         "register" -> options.operand ?: throw IllegalArgumentException("Name the directory to register.")
+        "gemini" -> options.operand ?: throw IllegalArgumentException("Name the gemini action (enable, disable, unlink, confirm-revocation, ack-catalog).")
         // The flag names the contract the caller reads (ADR 0013).
         "status" -> if (!options.json) throw IllegalArgumentException("status prints JSON only: tui status --json.")
       }
@@ -193,5 +207,6 @@ private const val USAGE = "usage: tui [--control-socket <path>]                 
   "       tui --dump [--frames <n>] [--columns <n>] [--rows <n>]  each frame as plain lines, without a terminal\n" +
   "       tui status --json                                     the readings, Workspaces and local requirements, as JSON\n" +
   "       tui check                                             the local requirements; fails unless all are met\n" +
-  "       tui await-listing <workspace> [--timeout <seconds>]   wait for ChatGPT to list the Workspace's Root\n" +
-  "       tui register <directory> [--name <name>]              register a Workspace at Read in the running Runtime"
+  "       tui await-listing <workspace> [--origin chatgpt|gemini] [--timeout <seconds>]\n" +
+  "       tui register <directory> [--name <name>]              register a Workspace at Read in the running Runtime\n" +
+  "       tui gemini enable|disable|unlink|confirm-revocation|ack-catalog [--confirm]"

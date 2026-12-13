@@ -1,5 +1,7 @@
 # A mutating call carries a caller-supplied key
 
+**Amended 2026-12-13 for Gemini Chat:** The Runtime-wide key space is partitioned so that ChatGPT and Frontend continue to share the existing in-memory namespace, while each Gemini owner binding has its own independent key and reply capacities and cannot evict ChatGPT records. Because an operator-managed HTTPS gateway can outlive the Runtime, Gemini mutations additionally persist a durable reservation before taking effect (see **Gemini key partitioning and durable reservations** below).
+
 The transport mints repeats nobody asked for. When a call goes unanswered past the tunnel's
 deadline, the tunnel client delivers it to the local server again and the tool body runs in
 full — and on the Unix-socket transport this project uses, that repeat is byte-identical to
@@ -84,3 +86,34 @@ Because the key is model-supplied, the tool description is the only lever on a r
 model initiates itself, and it is worded as an instruction rather than a field description,
 for the same reason ADR 0001 requires `uncertain` to say *effects uncertain, do not retry*
 in words a model acts on.
+
+## Gemini key partitioning and durable reservations (2026-12-13 amendment)
+
+The original in-memory-only rule relied on `tunnel-client` being the Runtime's child: a restart
+killed the transport so no repeat could survive. Gemini Chat reaches the Runtime through an
+independent operator-managed HTTPS gateway that can outlive a Runtime restart.
+
+1. **Partitioned key spaces:** ChatGPT and Frontend keep the existing shared in-memory namespace
+   and its unchanged retention (10 minutes past reply, 1024 records, 4096 keys). Each Gemini
+   owner binding gets an independent in-memory Delivery store with its own record and key caps,
+   so Gemini traffic can never evict or collide with ChatGPT records, and unlinking rotates the
+   binding into a fresh partition.
+2. **Gateway configuration:** The gateway must disable retries and request buffering on mutation
+   calls to `/mcp`.
+3. **Durable reservation before effects:** Before any new Gemini mutation can take effect, the
+   Runtime durably reserves a keyed SHA-256 digest of `(ownerBinding, request_id)` under the
+   Runtime state directory (`gemini-reservations`), serialized with the in-memory Delivery claim.
+   Reply bodies remain in memory only.
+4. **Release on confirmed failure:** If the first Delivery ends in `Outcome.Failed` (confirming
+   nothing on disk changed), the reservation is released so a repeat can proceed cleanly.
+5. **Post-restart refusal:** Reservations persisted by an earlier Runtime start are loaded at
+   startup. If a Gemini mutation arrives after a restart with an already-reserved key, the
+   Runtime refuses it as `failed` (`Failure.KeyReservedAfterRestart`) with an explicit
+   instruction to inspect Activity before acting again with a fresh `request_id`. The Runtime
+   never reconstructs success from a reservation.
+6. **Fail closed & recovery:** The durable reservation store is bounded (default 4096 entries,
+   configurable via `gemini_reservation_quota`). Storage I/O errors or capacity exhaustion fail
+   closed (`Failure.ReservationStoreUnavailable`) before any mutation begins. Recovery from
+   capacity exhaustion is an explicit local action documented in `docs/GEMINI_GATEWAY.md`
+   (stop the Runtime, inspect Activity, rotate/unlink or archive the reservation file, and start
+   again).

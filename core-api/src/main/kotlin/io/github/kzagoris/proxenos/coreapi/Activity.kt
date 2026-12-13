@@ -17,7 +17,7 @@ import kotlin.time.Duration
  * It binds no Workspace and carries no conversation identity; the Runtime holds none.
  */
 @Serializable
-enum class Origin { ChatGpt, Frontend }
+enum class Origin { ChatGpt, Gemini, Frontend }
 
 /** One Runtime start. Entries name the start they belong to; a restart is not a boundary. */
 @Serializable

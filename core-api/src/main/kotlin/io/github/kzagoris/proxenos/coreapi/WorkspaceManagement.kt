@@ -106,6 +106,29 @@ sealed interface ManagementAct<R> {
    */
   @Serializable
   data class TryOperation<R>(val op: Operation<R>) : ManagementAct<Outcome<R>>
+
+  /** Enables the local Gemini listener, generating a fresh binding ID if needed, and persists enablement. */
+  @Serializable
+  data object EnableGemini : ManagementAct<Unit>
+
+  /** Atomically closes Gemini admission, shuts down its listener and sessions, and persists disabled state. */
+  @Serializable
+  data object DisableGemini : ManagementAct<Unit>
+
+  /**
+   * Immediately and durably invalidates the local Gemini owner binding, closes the listener,
+   * and marks external revocation as pending until confirmed.
+   */
+  @Serializable
+  data object UnlinkGemini : ManagementAct<Unit>
+
+  /** Records that the operator revoked the old Gemini OAuth grant and sessions at the gateway and issuer. */
+  @Serializable
+  data object ConfirmGeminiRevocation : ManagementAct<Unit>
+
+  /** Stores the current rendered Gemini catalog fingerprint independently of ChatGPT's connector file. */
+  @Serializable
+  data object AcknowledgeGeminiCatalog : ManagementAct<Unit>
 }
 
 /**
@@ -146,6 +169,10 @@ sealed interface RuntimeEvent {
      * sees from the one source of truth. Static for the Runtime's life, so no change carries it.
      */
     val catalog: List<OperationSpec> = emptyList(),
+    /** False on a Gemini-only Runtime where OpenAI credentials and tunnel are not configured. */
+    val openaiConfigured: Boolean = true,
+    /** Local state of the Gemini Chat surface, independent of OpenAI's tunnel state. */
+    val gemini: GeminiStatus = GeminiStatus(),
   ) : RuntimeEvent {
     /** This state with [change] applied: the one fold both the core and a frontend use. */
     fun after(change: Change): Snapshot = when (change) {
@@ -170,6 +197,8 @@ sealed interface RuntimeEvent {
           activity.map { if (it.id == change.entry.id) change.entry else it }
         } else activity + change.entry,
       )
+      is Change.GeminiChanged -> copy(gemini = change.status)
+      is Change.OpenAiConfigured -> copy(openaiConfigured = change.configured)
     }
   }
 
@@ -217,6 +246,14 @@ sealed interface RuntimeEvent {
      */
     @Serializable
     data class EntryRecorded(val entry: ActivityEntry) : Change
+
+    /** Local Gemini state changed: enabled/disabled, listener state, binding, revocation, catalog, or timestamps. */
+    @Serializable
+    data class GeminiChanged(val status: GeminiStatus) : Change
+
+    /** Whether OpenAI tunnel support is configured on this Runtime. */
+    @Serializable
+    data class OpenAiConfigured(val configured: Boolean) : Change
   }
 }
 

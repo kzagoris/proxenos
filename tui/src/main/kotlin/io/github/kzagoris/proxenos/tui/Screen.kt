@@ -485,7 +485,11 @@ private fun row(feedRow: FeedRow, selected: Boolean, frame: Frame): Line {
   val attention = feedRow.entries.any { it.needsAttention }
   // The gutter: `!` for an unresolved outcome nobody has settled, and the cursor beside it.
   val gutter = (if (attention) "!" else " ") + (if (selected) ">" else " ")
-  val origin = if (entry.origin == Origin.ChatGpt) "ChatGPT " else "frontend"
+  val origin = when (entry.origin) {
+    Origin.ChatGpt -> "ChatGPT "
+    Origin.Gemini -> "Gemini  "
+    Origin.Frontend -> "frontend"
+  }
   val outcome = buildString {
     append(entry.outcome.said)
     entry.elapsed?.let { append(" ").append(took(it)) }

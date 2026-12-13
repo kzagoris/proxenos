@@ -1,6 +1,7 @@
 package io.github.kzagoris.proxenos.gui
 
 import io.github.kzagoris.proxenos.coreapi.AccessLevel
+import io.github.kzagoris.proxenos.coreapi.GeminiListenerState
 import io.github.kzagoris.proxenos.coreapi.RuntimeState
 import io.github.kzagoris.proxenos.frontend.Attachment
 import io.github.kzagoris.proxenos.frontend.RUN_COMMAND
@@ -35,9 +36,11 @@ fun GuiState.reading(stage: Stage): Reading {
       is Attachment.Attached -> Reading("Attached", Tone.Ok, Res.drawable.check_circle)
       is Attachment.Absent -> Reading(if (stopped) "Stopped" else "Not running", Tone.Warn, Res.drawable.power_settings_new)
     }
-    Stage.Tunnel -> when (val state = snapshot?.runtime?.state) {
-      null -> cantTell
+    Stage.Tunnel -> when {
+      snapshot == null -> cantTell
+      !snapshot.openaiConfigured -> Reading("Not configured", Tone.None, Res.drawable.link_off)
       else -> {
+        val state = snapshot.runtime.state
         val (tone, icon) = when (state) {
           RuntimeState.Connected -> Tone.Ok to Res.drawable.check_circle
           RuntimeState.Connecting -> Tone.Info to Res.drawable.sync
@@ -49,8 +52,17 @@ fun GuiState.reading(stage: Stage): Reading {
     }
     Stage.Connector -> when {
       snapshot == null -> cantTell
+      !snapshot.openaiConfigured -> Reading("Not configured", Tone.None, Res.drawable.help)
       snapshot.connectorUnconfirmed -> Reading(Wording.connector(snapshot.connectorUnconfirmed), Tone.Warn, Res.drawable.warning)
       else -> Reading(Wording.connector(snapshot.connectorUnconfirmed), Tone.Ok, Res.drawable.check_circle)
+    }
+    Stage.Gemini -> when {
+      snapshot == null -> cantTell
+      !snapshot.gemini.configured -> Reading("Not configured", Tone.None, Res.drawable.help)
+      snapshot.gemini.revocationPending -> Reading("Revocation pending", Tone.Warn, Res.drawable.warning)
+      snapshot.gemini.listener is GeminiListenerState.Failed -> Reading("Failed", Tone.Bad, Res.drawable.error)
+      snapshot.gemini.listener is GeminiListenerState.Listening -> Reading("Listening", Tone.Ok, Res.drawable.check_circle)
+      else -> Reading("Disabled", Tone.None, Res.drawable.link_off)
     }
   }
 }
@@ -73,7 +85,14 @@ fun GuiState.badge(destination: Destination): String? {
     }
     Destination.Activity -> snapshot.feed.count { it.needsAttention }.takeIf { it > 0 }?.toString()
       ?: commands.size.takeIf { it > 0 }?.toString()
-    Destination.Connection -> "!".takeIf { snapshot.runtime.state is RuntimeState.Failed || snapshot.connectorUnconfirmed }
+    Destination.Connection -> "!".takeIf {
+      (snapshot.openaiConfigured && (snapshot.runtime.state is RuntimeState.Failed || snapshot.connectorUnconfirmed)) ||
+        (snapshot.gemini.configured && (
+          snapshot.gemini.listener is GeminiListenerState.Failed ||
+            snapshot.gemini.revocationPending ||
+            (snapshot.gemini.enabled && snapshot.gemini.catalogUnconfirmed)
+          ))
+    }
   }
 }
 
@@ -83,6 +102,7 @@ fun GuiState.badge(destination: Destination): String? {
  */
 fun GuiState.tunnelBanner(): Pair<String, Tone>? {
   val snapshot = snapshot ?: return null
+  if (!snapshot.openaiConfigured) return null
   return when (snapshot.runtime.state) {
     is RuntimeState.Failed -> "The tunnel Failed: a link that worked has gone stale, and the tunnel client keeps retrying." to Tone.Bad
     // Since this start or since the user last Connected: whichever it was entered at.

@@ -12,6 +12,40 @@ internal fun OperationSpec.toolAnnotations() = ToolAnnotations(
   readOnlyHint = annotations.readOnly, destructiveHint = annotations.destructive, openWorldHint = annotations.openWorld,
 )
 
+/** Provider-specific tool metadata. OpenAI file metadata stays on the ChatGPT profile only. */
+internal fun OperationSpec.providerMeta(profile: McpClientProfile): JsonObject? = when (profile) {
+  McpClientProfile.ChatGpt -> if (fileArguments.isEmpty()) null else buildJsonObject {
+    put("openai/fileParams", JsonArray(fileArguments.map(::JsonPrimitive)))
+  }
+  McpClientProfile.Gemini -> null
+}
+
+/**
+ * Fingerprints the actual rendered catalog for [profile] (tool names, descriptions, rendered
+ * schemas, annotations, provider metadata, and omissions) independently of ChatGPT's core
+ * catalog fingerprint.
+ */
+fun renderedCatalogFingerprint(catalog: List<OperationSpec>, profile: McpClientProfile = McpClientProfile.Gemini): String {
+  val digest = java.security.MessageDigest.getInstance("SHA-256")
+  val json = Json { encodeDefaults = true }
+  fun field(value: String) {
+    val bytes = value.toByteArray(Charsets.UTF_8)
+    digest.update(java.nio.ByteBuffer.allocate(Int.SIZE_BYTES).putInt(bytes.size).array())
+    digest.update(bytes)
+  }
+  field(profile.name)
+  field(catalog.size.toString())
+  for (spec in catalog) {
+    field(spec.name)
+    field(spec.description)
+    field(json.encodeToString(ToolSchema.serializer(), spec.inputSchema()))
+    field(spec.outputSchema()?.let { json.encodeToString(ToolSchema.serializer(), it) }.orEmpty())
+    field(json.encodeToString(ToolAnnotations.serializer(), spec.toolAnnotations()))
+    field(spec.providerMeta(profile)?.toString().orEmpty())
+  }
+  return java.util.HexFormat.of().formatHex(digest.digest())
+}
+
 private fun objectSchema(arguments: List<ArgumentSpec>, definitions: List<ArgumentSpec> = emptyList()) = ToolSchema(
   properties = buildJsonObject { arguments.forEach { put(it.name, it.schema()) } },
   required = arguments.filter { it.required }.map { it.name },

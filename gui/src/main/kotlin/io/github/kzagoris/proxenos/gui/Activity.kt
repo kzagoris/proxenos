@@ -224,11 +224,13 @@ private fun FeedRowItem(row: FeedRow, selected: Boolean, modifier: Modifier, sel
 
 private fun Origin.icon() = when (this) {
   Origin.ChatGpt -> Res.drawable.smart_toy
+  Origin.Gemini -> Res.drawable.smart_toy
   Origin.Frontend -> Res.drawable.person
 }
 
 private fun Origin.words() = when (this) {
   Origin.ChatGpt -> "ChatGPT"
+  Origin.Gemini -> "Gemini"
   Origin.Frontend -> "a frontend (tried by hand)"
 }
 

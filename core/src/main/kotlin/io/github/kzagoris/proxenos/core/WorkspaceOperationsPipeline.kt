@@ -7,7 +7,11 @@ import kotlin.time.Duration
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -63,7 +67,16 @@ class WorkspaceOperationsPipeline internal constructor(
   /** Concurrent commands per Runtime. Configuration, like the budget above it. */
   commandConcurrency: Int = Operation.COMMAND_CONCURRENCY_CAP,
   private val attachments: AttachmentDownloads = AttachmentDownloads(),
+  private val geminiCommandBudget: Duration = commandBudget,
+  private val geminiSearchBudget: Duration = searchBudget,
+  private val geminiGit: GitTools = git,
 ) {
+  /**
+   * Runtime-owned scope for admitted non-command Operations so closing a client listener
+   * (such as Gemini Disable) never abandons work already admitted.
+   */
+  private val executionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
   /**
    * Where a command that outran its call goes, the cap on concurrent commands, and the
    * Stop that reaches both. Held by the pipeline because all three are per **Runtime** and not
@@ -84,40 +97,93 @@ class WorkspaceOperationsPipeline internal constructor(
     activity,
     Operation.SEARCH_BUDGET,
     PathLocks(),
+    git = GitTools(budget = Operation.GIT_BUDGET),
     commandBudget = config.commandBudget,
     runner = CommandRunner(grace = config.killGrace),
-    deliveries = Deliveries(config.deliveryRetention, config.deliveryRecordQuota, config.deliveryKeyQuota),
+    deliveries = Deliveries(
+      config.deliveryRetention,
+      config.deliveryRecordQuota,
+      config.deliveryKeyQuota,
+      GeminiReservations(config.geminiReservationsFile, config.geminiReservationQuota),
+    ),
     commandConcurrency = config.commandConcurrency,
+    attachments = AttachmentDownloads(
+      trustedHostsByOrigin = mapOf(
+        Origin.ChatGpt to AttachmentDownloads.OPENAI_TRUSTED_HOSTS,
+        Origin.Frontend to AttachmentDownloads.OPENAI_TRUSTED_HOSTS,
+        Origin.Gemini to config.geminiTrustedHosts,
+      ),
+    ),
+    geminiCommandBudget = config.geminiCommandBudget,
+    geminiSearchBudget = config.geminiSearchBudget,
+    geminiGit = GitTools(budget = config.geminiGitBudget),
   )
 
   val catalog: List<OperationSpec> = OperationCatalog.ENTRIES
 
   /**
-   * The view one surface calls through — one for the `mcp` adapter, one for the control
-   * socket — with its [Origin] bound here and nowhere else. `perform` takes no origin
-   * argument, so a caller cannot claim an Origin that is not its own: a bug in the MCP adapter
-   * cannot write "Frontend" against a ChatGPT command, which is the one record anybody relies
-   * on after an unattended `run_command`.
+   * The view one surface calls through — one for ChatGPT MCP, one for Gemini MCP, one for the
+   * control socket — with its [Origin] bound here and nowhere else.
    */
-  fun operationsFor(origin: Origin): WorkspaceOperations = Surface(origin)
+  fun operationsFor(
+    origin: Origin,
+    bindingId: () -> String? = { null },
+    admissionOpen: () -> Boolean = { true },
+  ): WorkspaceOperations = Surface(origin, bindingId, admissionOpen)
 
-  private inner class Surface(private val origin: Origin) : WorkspaceOperations {
+  private inner class Surface(
+    private val origin: Origin,
+    private val bindingId: () -> String?,
+    private val admissionOpen: () -> Boolean,
+  ) : WorkspaceOperations {
     override val catalog: List<OperationSpec> get() = this@WorkspaceOperationsPipeline.catalog
     override suspend fun <R> perform(op: Operation<R>): Outcome<R> =
-      this@WorkspaceOperationsPipeline.perform(origin, op)
+      this@WorkspaceOperationsPipeline.perform(origin, bindingId, admissionOpen, op)
   }
+
+  private fun commandBudgetFor(origin: Origin): Duration =
+    if (origin == Origin.Gemini) geminiCommandBudget else commandBudget
+
+  private fun searchBudgetFor(origin: Origin): Duration =
+    if (origin == Origin.Gemini) geminiSearchBudget else searchBudget
+
+  private fun gitFor(origin: Origin): GitTools =
+    if (origin == Origin.Gemini) geminiGit else git
 
   /**
    * Safe to call concurrently from any dispatcher. The blocking `java.nio` work below runs on
    * an I/O dispatcher chosen here rather than by the caller: an adapter that forgot to switch
    * would starve the SDK's CPU-sized pool, and that failure looks like an unrelated hang.
    */
-  private suspend fun <R> perform(origin: Origin, op: Operation<R>): Outcome<R> = withContext(Dispatchers.IO) {
+  private suspend fun <R> perform(
+    origin: Origin,
+    bindingId: () -> String?,
+    admissionOpen: () -> Boolean,
+    op: Operation<R>,
+  ): Outcome<R> = withContext(Dispatchers.IO) {
     // Marked first, because the budget runs from the frame's arrival and not from the first
     // step this Runtime chooses to take with it.
     val arrivedAt = TimeSource.Monotonic.markNow()
     val spec = OperationCatalog.specFor(op)
     val scoped = op as? Operation.Scoped<*>
+
+    // Atomically block new Deliveries when the surface's admission is closed (e.g., Gemini Disable).
+    if (!admissionOpen()) {
+      return@withContext Outcome.Failed(
+        Failure.ListenerDisabled,
+        "This Operation failed and changed nothing: this client surface is disabled on this Runtime.",
+      )
+    }
+
+    val ownerBinding = if (origin == Origin.Gemini) bindingId() else null
+    if (origin == Origin.Gemini && ownerBinding.isNullOrBlank()) {
+      return@withContext Outcome.Failed(
+        Failure.ListenerDisabled,
+        "This Operation failed and changed nothing: Gemini is not linked to an active owner binding.",
+      )
+    }
+    val namespace = if (origin == Origin.Gemini) Deliveries.Namespace.Gemini(ownerBinding!!) else Deliveries.Namespace.Default
+    val effectiveBudget = commandBudgetFor(origin)
 
     // A repeat Delivery is answered before anything else, and above admission on purpose: an
     // Access Level lowered between Deliveries does not change the answer. A repeat is
@@ -125,12 +191,12 @@ class WorkspaceOperationsPipeline internal constructor(
     // from the model that the mutation happened. It opens no entry of its own either — an
     // Operation is recorded once, and each later Delivery appends a fact against it.
     val key = scoped?.deliveryKey?.takeIf { it.isNotBlank() }
-    var claim = key?.let { deliveries.claim(it, op) }
+    var claim = key?.let { deliveries.claim(namespace, it, op) }
     while (claim is Deliveries.Claim.Repeat) {
-      repeat<R>(claim.record, arrivedAt)?.let { return@withContext it }
+      repeat<R>(claim.record, arrivedAt, effectiveBudget)?.let { return@withContext it }
       // The first Delivery failed and released the key: nothing changed, so this arrival is a
       // first Delivery after all, rather than a `failed` passed off as a recorded result.
-      claim = deliveries.claim(key!!, op)
+      claim = deliveries.claim(namespace, key!!, op)
     }
     val first = (claim as? Deliveries.Claim.First)?.record
 
@@ -139,7 +205,7 @@ class WorkspaceOperationsPipeline internal constructor(
     // withheld is exactly what the unattended account exists to show. The Workspace recorded is
     // the name the call gave, whether or not it resolves.
     val arrival = try {
-      Arrival(activity.open(origin, scoped?.workspace, spec.name, OperationCatalog.argumentsOf(op)), arrivedAt)
+      Arrival(activity.open(origin, scoped?.workspace, spec.name, OperationCatalog.argumentsOf(op), ownerBinding), arrivedAt)
     } catch (unrecorded: Throwable) {
       // Nothing was started, so a repeat waiting on this key is owed exactly that.
       first?.let { deliveries.replied(it, notRecorded(unrecorded)) }
@@ -147,22 +213,62 @@ class WorkspaceOperationsPipeline internal constructor(
     }
     val entry = arrival.entry
     first?.entry?.complete(entry)
-    val outcome = try {
-      admitAndRun(op, spec, scoped, arrival, claim)
-    } catch (interrupted: Throwable) {
-      // Cancellation, or a defect. Either way this Runtime is still here to say what happened,
-      // and an entry left open would read back as Lost — which is reserved for an Operation the
-      // Runtime was taken from. What it did to disk is genuinely unknown, so it says so.
-      //
-      // Unless the work outlived the call: a `run_command` whose answer was discarded is still
-      // running, and closing its entry here would be this Runtime saying an Operation ended
-      // that it is at this moment carrying to completion. What its first Delivery would
-      // have answered is then the Handle, and a repeat is owed that.
-      val carried = commands.promotedReply(entry)
-      val reply: Outcome<*> = if (carried != null) Outcome.Ok(carried) else {
-        // Import has no suspension or cancellation check once staging begins. A coroutine
-        // cancellation here therefore preceded all filesystem effects, including while locked.
-        val ended = if (op is Operation.ImportAttachment && interrupted is CancellationException) Outcome.Failed(
+
+    if (op is Operation.RunCommand || (op is Operation.ImportAttachment && origin != Origin.Gemini)) {
+      val outcome = try {
+        admitAndRun(origin, ownerBinding, op, spec, scoped, arrival, claim)
+      } catch (interrupted: Throwable) {
+        val carried = commands.promotedReply(entry)
+        val reply: Outcome<*> = if (carried != null) Outcome.Ok(carried) else {
+          val ended = if (op is Operation.ImportAttachment && interrupted is CancellationException) Outcome.Failed(
+            Failure.IoError(scoped?.workspace, "Attachment download interrupted"),
+            "This Operation failed and changed nothing: attachment download was interrupted before destination replacement; no staging file was created.",
+          ) else Outcome.Uncertain(
+            Uncertainty.Interrupted,
+            "This Operation did not complete: " +
+              (if (op is Operation.ImportAttachment) "attachment transfer interrupted" else interrupted.toString()) +
+              ". Its effects on disk are unknown — " + Outcome.Uncertain.EFFECTS_UNCERTAIN + ".",
+          )
+          activity.complete(entry, OperationCatalog.recordOf(op, ended))
+          ended
+        }
+        commands.recorded(entry)
+        first?.let { deliveries.replied(it, reply) }
+        throw interrupted
+      }
+      if (!outcome.isPromotion()) {
+        activity.complete(entry, OperationCatalog.recordOf(op, outcome))
+      }
+      commands.recorded(entry)
+      first?.let { deliveries.replied(it, outcome) }
+      @Suppress("UNCHECKED_CAST")
+      return@withContext outcome as Outcome<R>
+    }
+
+    // If Stop already began, refuse directly without launching on the cancelled executionScope.
+    if (commands.stopping) {
+      val refused = Outcome.Failed(
+        Failure.RuntimeStopping,
+        "This Operation failed and changed nothing: this Runtime is stopping and is not taking " +
+          "new calls. Nothing was started.",
+      )
+      activity.complete(entry, OperationCatalog.recordOf(op, refused))
+      commands.recorded(entry)
+      first?.let { deliveries.replied(it, refused) }
+      return@withContext refused
+    }
+
+    // Non-command Operations run in the Runtime-owned executionScope so closing a listener or
+    // losing the HTTP response never abandons admitted work. If the caller is cancelled before
+    // receiving the reply, the completed outcome is marked Undelivered and settles on repeat Delivery.
+    val handoverLock = Any()
+    var callerCancelled = false
+    var finishedOutcome: Outcome<R>? = null
+    val work = executionScope.async {
+      val outcome = try {
+        admitAndRun(origin, ownerBinding, op, spec, scoped, arrival, claim)
+      } catch (interrupted: Throwable) {
+        val ended: Outcome<R> = if (op is Operation.ImportAttachment && interrupted is CancellationException) Outcome.Failed(
           Failure.IoError(scoped?.workspace, "Attachment download interrupted"),
           "This Operation failed and changed nothing: attachment download was interrupted before destination replacement; no staging file was created.",
         ) else Outcome.Uncertain(
@@ -172,26 +278,36 @@ class WorkspaceOperationsPipeline internal constructor(
             ". Its effects on disk are unknown — " + Outcome.Uncertain.EFFECTS_UNCERTAIN + ".",
         )
         activity.complete(entry, OperationCatalog.recordOf(op, ended))
-        ended
+        commands.recorded(entry)
+        first?.let { deliveries.replied(it, ended) }
+        return@async ended
+      }
+      activity.complete(entry, OperationCatalog.recordOf(op, outcome))
+      val markUndelivered = synchronized(handoverLock) {
+        finishedOutcome = outcome
+        callerCancelled && outcome !is Outcome.Failed
+      }
+      if (markUndelivered) {
+        activity.undelivered(entry)
       }
       commands.recorded(entry)
-      first?.let { deliveries.replied(it, reply) }
-      throw interrupted
+      first?.let { deliveries.replied(it, outcome) }
+      outcome
     }
-    // A Promoted reply precedes its outcome, so there is nothing to complete yet: the
-    // entry stays open, reads InFlight, and is closed by the Runtime-scoped coroutine carrying
-    // the command. Every other Operation is completed here.
-    if (!outcome.isPromotion()) {
-      // Nothing written above is touched; this is a second record, and its absence after a
-      // restart is what reads back as Lost.
-      activity.complete(entry, OperationCatalog.recordOf(op, outcome))
+
+    try {
+      work.await()
+    } catch (cancelled: CancellationException) {
+      val markUndeliveredNow = synchronized(handoverLock) {
+        callerCancelled = true
+        val done = finishedOutcome
+        done != null && done !is Outcome.Failed
+      }
+      if (markUndeliveredNow) {
+        activity.undelivered(entry)
+      }
+      throw cancelled
     }
-    // Settled means recorded: a Stop waits on this rather than on the work alone, so it never
-    // returns having ended an Operation it had not yet said it ended.
-    commands.recorded(entry)
-    // The reply is kept only once it is in the account, so a repeat never answers ahead of it.
-    first?.let { deliveries.replied(it, outcome) }
-    outcome
   }
 
   /** A reply that arrived before its Operation's outcome exists, and so closes no entry. */
@@ -199,6 +315,8 @@ class WorkspaceOperationsPipeline internal constructor(
 
   /** Everything between the two Activity records: the admission steps, then the work itself. */
   private suspend fun <R> admitAndRun(
+    origin: Origin,
+    ownerBinding: String?,
     op: Operation<R>,
     spec: OperationSpec,
     scoped: Operation.Scoped<*>?,
@@ -263,6 +381,17 @@ class WorkspaceOperationsPipeline internal constructor(
           "new id only for an intentional new execution. The operation '${claim.key}' named was " +
           "performed earlier, and its recorded result is no longer held.",
       )
+      is Deliveries.Claim.ReservedBeforeRestart -> return Outcome.Failed(
+        Failure.KeyReservedAfterRestart(claim.key),
+        "This Operation failed and changed nothing: ${Operation.KEY_ARGUMENT} '${claim.key}' was " +
+          "durably reserved before this Runtime restarted, so it was not run again. Inspect " +
+          "Activity to see what happened on the earlier start before acting again with a fresh " +
+          "${Operation.KEY_ARGUMENT}.",
+      )
+      is Deliveries.Claim.StorageUnavailable -> return Outcome.Failed(
+        Failure.ReservationStoreUnavailable(claim.detail),
+        "This Operation failed and changed nothing: ${claim.detail}",
+      )
       else -> Unit
     }
 
@@ -275,21 +404,23 @@ class WorkspaceOperationsPipeline internal constructor(
       require(index >= 0) { "'$mutated' must be one of ${spec.name}'s confined paths" }
       confined[index]
     }
-    return if (target == null) shape(op, workspace, mutating = false, paths = confined, arrival = arrival)
+    return if (target == null) shape(origin, ownerBinding, op, workspace, mutating = false, paths = confined, arrival = arrival)
     else locks.withPathLock(target.toString()) {
-      shape(op, workspace, mutating = true, paths = confined, arrival = arrival)
+      shape(origin, ownerBinding, op, workspace, mutating = true, paths = confined, arrival = arrival)
     }
   }
 
   /** The last step: one of ok / failed / uncertain, and never an exception escaping the core. */
   private suspend fun <R> shape(
+    origin: Origin,
+    ownerBinding: String?,
     op: Operation<R>,
     workspace: Workspace?,
     mutating: Boolean,
     paths: List<Path>,
     arrival: Arrival,
   ): Outcome<R> = try {
-    dispatch(op, workspace, paths, arrival)
+    dispatch(origin, ownerBinding, op, workspace, paths, arrival)
   } catch (failure: IOException) {
     val detail = failure.message ?: failure.toString()
     // A Root that breaks mid-operation is not policed mid-operation; it surfaces as whatever
@@ -307,6 +438,8 @@ class WorkspaceOperationsPipeline internal constructor(
 
   @Suppress("UNCHECKED_CAST") // Each sealed request fixes its result type.
   private suspend fun <R> dispatch(
+    origin: Origin,
+    ownerBinding: String?,
     op: Operation<R>,
     workspace: Workspace?,
     paths: List<Path>,
@@ -314,25 +447,27 @@ class WorkspaceOperationsPipeline internal constructor(
   ): Outcome<R> = when (op) {
     Operation.ListWorkspaces -> Outcome.Ok(registry.listings())
     // A Scoped Operation reaches here only through admission, which cannot yield a null.
-    is Operation.ImportAttachment -> importAttachment(op, workspace!!, paths.single(), registry, attachments)
+    is Operation.ImportAttachment -> importAttachment(op, workspace!!, paths.single(), registry, attachments, origin)
     is Operation.ExportFile -> exportFile(op, workspace!!, paths.single())
     is Operation.ReadFiles -> readFiles(op, workspace!!)
     is Operation.CreateDirectory -> createDirectory(op, workspace!!, paths.single())
     is Operation.ReadFile -> readFile(op, workspace!!, paths.single())
     is Operation.ListDirectory -> listDirectory(op, workspace!!, paths.single())
-    is Operation.Search -> search(op, workspace!!, paths.single(), searchBudget)
-    is Operation.GitStatus -> gitStatus(workspace!!, paths.single(), git)
-    is Operation.GitDiff -> gitDiff(op, workspace!!, paths.single(), git)
-    is Operation.GitLog -> gitLog(op, workspace!!, paths.single(), git)
+    is Operation.Search -> search(op, workspace!!, paths.single(), searchBudgetFor(origin))
+    is Operation.GitStatus -> gitStatus(workspace!!, paths.single(), gitFor(origin))
+    is Operation.GitDiff -> gitDiff(op, workspace!!, paths.single(), gitFor(origin))
+    is Operation.GitLog -> gitLog(op, workspace!!, paths.single(), gitFor(origin))
     is Operation.WriteFile -> writeFile(op, workspace!!, paths.single())
     is Operation.EditFile -> editFile(op, workspace!!, paths.single())
     // No lock above: a command with full account authority has nothing meaningful to lock on,
     // and it is the concurrency cap inside that guards the machine instead.
-    is Operation.RunCommand -> runCommand(op, workspace!!, paths.single(), arrival, runner, commandBudget, commands)
+    is Operation.RunCommand -> runCommand(
+      op, workspace!!, paths.single(), arrival, runner, commandBudgetFor(origin), commands, origin, ownerBinding,
+    )
     // It names no path, so there is none in [paths]: what it collects already ran, wherever it
     // was confined to then. The Access Level was re-checked above like any other call's, which
     // is the whole of what closes the route when a Workspace drops below Command.
-    is Operation.GetResult -> commands.collect(op, workspace!!)
+    is Operation.GetResult -> commands.collect(op, workspace!!, origin, ownerBinding)
   } as Outcome<R>
 
   /**
@@ -345,9 +480,9 @@ class WorkspaceOperationsPipeline internal constructor(
    * so "nothing changed" would be a lie.
    */
   @Suppress("UNCHECKED_CAST") // The record was claimed by an equal Operation, so of this R.
-  private suspend fun <R> repeat(record: Deliveries.Record, arrivedAt: TimeMark): Outcome<R>? {
+  private suspend fun <R> repeat(record: Deliveries.Record, arrivedAt: TimeMark, budget: Duration): Outcome<R>? {
     val reply = if (record.reply.isCompleted) record.reply.getCompleted()
-    else withTimeoutOrNull(arrivedAt.remaining(commandBudget)) { record.reply.await() }
+    else withTimeoutOrNull(arrivedAt.remaining(budget)) { record.reply.await() }
     // Released, so there is no recorded result to hand over: the caller claims the key afresh.
     if (reply is Outcome.Failed) return null
     // The entry is opened microseconds after the claim, and before any reply other than a
@@ -391,7 +526,10 @@ class WorkspaceOperationsPipeline internal constructor(
    * parallel, so Stop costs one grace period in total, not one per command**. What was running
    * is left **Uncertain**, not **Lost** — the Runtime chose to end it and knows that it did.
    */
-  suspend fun stop() = commands.stop()
+  suspend fun stop() {
+    commands.stop()
+    executionScope.cancel()
+  }
 
   /** `ManagementAct.StopOperation`: one running command ended, left Uncertain. False if [entry] names none. */
   suspend fun stopOperation(entry: ActivityEntryId): Boolean = commands.stopOne(entry)

@@ -333,6 +333,8 @@ internal suspend fun runCommand(
   runner: CommandRunner,
   budget: Duration,
   commands: CommandRuntime,
+  origin: Origin = Origin.ChatGpt,
+  ownerBinding: String? = null,
 ): Outcome<CommandReply> {
   if (op.command.isBlank()) return Outcome.Failed(
     Failure.InvalidArgument("command"),
@@ -356,7 +358,7 @@ internal suspend fun runCommand(
         "This Operation failed and changed nothing: the command could not be started: $detail",
       )
     }
-    val running = commands.begin(arrival.entry, workspace.name, op, execution)
+    val running = commands.begin(arrival.entry, workspace.name, op, execution, origin, ownerBinding)
     val exit = try {
       // What is left of the budget, not the whole of it: the budget is measured from frame arrival, and
       // admission has already spent some of it resolving a Root and confining a path.

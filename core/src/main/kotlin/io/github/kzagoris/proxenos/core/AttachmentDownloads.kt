@@ -28,15 +28,31 @@ import kotlin.time.Duration.Companion.seconds
 
 internal data class DownloadedAttachment(val bytes: ByteArray, val mimeType: String?)
 
-/** Exact observed origins, not a wildcard for a cloud provider. Configuration is test-only. */
+/** Exact observed origins, not a wildcard for a cloud provider. Trusted hosts are bound per Origin. */
 internal class AttachmentDownloads(
-  private val trustedHosts: Set<String> = setOf("files.oaiusercontent.com", "oaisdmntprdenmarkeast.blob.core.windows.net"),
+  trustedHosts: Set<String> = OPENAI_TRUSTED_HOSTS,
   private val port: Int = 443,
   private val permitLoopback: Boolean = false,
   private val tlsTrust: X509TrustManager? = null,
   private val budget: Duration = 25.seconds,
+  private val trustedHostsByOrigin: Map<Origin, Set<String>> = mapOf(
+    Origin.ChatGpt to trustedHosts,
+    Origin.Frontend to trustedHosts,
+    Origin.Gemini to emptySet(),
+  ),
 ) {
-  suspend fun read(reference: AttachmentReference): Outcome<DownloadedAttachment> {
+  suspend fun read(reference: AttachmentReference, origin: Origin = Origin.ChatGpt): Outcome<DownloadedAttachment> {
+    reference.inlineBase64?.let { encoded ->
+      if (encoded.length > MAX_INLINE_BASE64_CHARS) return tooLarge()
+      val bytes = try {
+        java.util.Base64.getDecoder().decode(encoded)
+      } catch (_: IllegalArgumentException) {
+        return assetFailure("file", "Inline attachment payload is not valid Base64; no destination was changed.")
+      }
+      if (bytes.size > ASSET_BYTE_CAP) return tooLarge()
+      return Outcome.Ok(DownloadedAttachment(bytes, reference.mimeType?.substringBefore(';')?.trim()?.lowercase()))
+    }
+    val trustedHosts = trustedHostsByOrigin[origin].orEmpty()
     if (reference.fileId.isBlank() || reference.downloadUrl.isBlank()) return assetFailure("file", "A genuine host reference needs nonempty download_url and file_id. Reattach the file to obtain a fresh reference.")
     if (reference.downloadUrl.length > 8192 || reference.fileId.length > 512 || (reference.mimeType?.length ?: 0) > 128 || (reference.fileName?.length ?: 0) > 512) return assetFailure("file", "The attachment reference exceeds its bounded metadata size.")
     val uri = try { URI(reference.downloadUrl) } catch (_: Exception) { return refusedOrigin() }
@@ -98,6 +114,11 @@ internal class AttachmentDownloads(
 
   private fun refusedOrigin() = assetFailure("file", "Attachment origin refused: HTTPS on an exact trusted attachment host and public resolved addresses are required; credentials, custom ports and redirects are not accepted.")
   private fun tooLarge() = assetFailure("file", "Attachment exceeds the 1 MiB streaming byte cap; no destination was changed.")
+
+  companion object {
+    val OPENAI_TRUSTED_HOSTS: Set<String> = setOf("files.oaiusercontent.com", "oaisdmntprdenmarkeast.blob.core.windows.net")
+    private const val MAX_INLINE_BASE64_CHARS: Int = ((ASSET_BYTE_CAP + 2) / 3) * 4
+  }
 }
 
 private fun publicAddress(address: InetAddress): Boolean {

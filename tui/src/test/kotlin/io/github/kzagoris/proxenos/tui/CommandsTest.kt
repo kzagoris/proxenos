@@ -117,8 +117,10 @@ class CommandsTest {
     val out = StringBuilder()
     assertEquals(0, status(attachment, local(), runtime = null, out))
     val status = json(out.toString())
-    assertEquals(1, status["version"]!!.jsonPrimitive.int)
+    assertEquals(2, status["version"]!!.jsonPrimitive.int)
     assertEquals("absent", status.text("runtime"))
+    assertEquals(JsonNull, status["openaiConfigured"])
+    assertEquals(JsonNull, status["gemini"])
     assertEquals(JsonNull, status["workspaces"])
     val requirements = status["requirements"]!!.jsonArray.associate { it.jsonObject.text("name") to it.jsonObject }
     assertEquals(setOf("runtime", "tunnel-client", "credentials"), requirements.keys)
@@ -262,5 +264,60 @@ class CommandsTest {
     val out = StringBuilder()
     assertEquals(1, register(attachment, temporary.toString(), null, out))
     assertTrue("runtime register" in out, out.toString())
+  }
+
+  @Test
+  fun `status v2 reports Gemini-only Runtime with openaiConfigured false and null tunnel and connector`() = runBlocking<Unit> {
+    val stateDir = Files.createDirectories(temporary.resolve("gemini-only-state"))
+    val config = RuntimeConfig(
+      stateDirectory = stateDir,
+      controlSocket = Files.createDirectories(socket.parent).resolve(socket.fileName),
+      geminiSocket = temporary.resolve("gemini.sock"),
+      geminiGatewayUid = 1000,
+    )
+    val feed = RuntimeFeed()
+    val registry = WorkspaceRegistry(config.registryFile, feed)
+    val activity = Activity(config.activityFile, config.activityRetention, feed)
+    val operations = WorkspaceOperationsPipeline(registry, activity, config).also { pipeline = it }
+    val gemini = io.github.kzagoris.proxenos.core.GeminiController(config, feed, "gem-fp")
+    val core = RuntimeManagement(registry, activity, tunnel = null, operations, connector = null, feed, gemini) {}
+    server = ControlServer(core, socket).apply { start() }
+
+    val out = StringBuilder()
+    assertEquals(0, status(attachment, local(), runtime = null, out))
+    val parsed = json(out.toString())
+    assertEquals(2, parsed["version"]!!.jsonPrimitive.int)
+    assertEquals("running", parsed.text("runtime"))
+    assertEquals("false", parsed.text("openaiConfigured"))
+    assertEquals(JsonNull, parsed["tunnel"])
+    assertEquals(JsonNull, parsed["connector"])
+    val gemObj = parsed["gemini"]!!.jsonObject
+    assertEquals("true", gemObj.text("configured"))
+    assertEquals("false", gemObj.text("enabled"))
+    assertEquals("Disabled", gemObj.text("listener"))
+    assertEquals("false", gemObj.text("revocationPending"))
+
+    // `tui gemini enable` without --confirm prints exposure and refuses; with --confirm enables.
+    register("docs", "docs")
+    val unconfirmed = StringBuilder()
+    assertEquals(1, geminiCommand(attachment, "enable", confirmed = false, unconfirmed))
+    assertContains(unconfirmed.toString(), "History")
+    assertContains(unconfirmed.toString(), "Command")
+    assertContains(unconfirmed.toString(), "docs")
+
+    val confirmed = StringBuilder()
+    assertEquals(0, geminiCommand(attachment, "enable", confirmed = true, confirmed))
+    assertContains(confirmed.toString(), "Gemini enabled")
+
+    // `await-listing --origin gemini` ignores ChatGPT and succeeds on Gemini listing.
+    val waitOut = StringBuilder()
+    val waiting = scope.async { awaitListing(attachment, "docs", 10.seconds, waitOut, Origin.Gemini) }
+    withTimeout(5.seconds) { while ("Waiting" !in waitOut) delay(20.milliseconds) }
+    operations.operationsFor(Origin.ChatGpt).perform(Operation.ListDirectory("docs"))
+    delay(250.milliseconds)
+    assertFalse(waiting.isCompleted, "ChatGPT listing must not satisfy Gemini await-listing")
+    operations.operationsFor(Origin.Gemini, bindingId = { gemini.currentBindingId }).perform(Operation.ListDirectory("docs"))
+    assertEquals(0, withTimeout(5.seconds) { waiting.await() }, waitOut.toString())
+    assertContains(waitOut.toString(), "Gemini listed the Root")
   }
 }
