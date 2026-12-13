@@ -231,9 +231,9 @@ class SetupPaneTest {
     setContent { ProxenosTheme(false) { Box(Modifier.size(1000.dp, 760.dp)) {
       Shell(GuiState(attachment = Attachment.Absent(Reason.NotAnswering), setup = SetupProgress(), setupVisible = true), sent::add)
     } } }
-    onNodeWithText("Set up a new tunnel").performClick()
+    onNodeWithText("Set up a new tunnel").performScrollTo().performClick()
     assertEquals(GuiIntent.SetupNavigate(SetupStep.Tunnel), sent.last())
-    onNodeWithText("Use an existing tunnel").performClick()
+    onNodeWithText("Use an existing tunnel").performScrollTo().performClick()
     assertEquals(GuiIntent.SetupNavigate(SetupStep.Tunnel, 1), sent.last())
     onNodeWithText("Finish later").performClick()
     assertEquals(GuiIntent.FinishLater, sent.last())
@@ -273,5 +273,19 @@ class SetupPaneTest {
     assertFalse(save.toString().contains("fixture-key"))
     onNodeWithText("Show").performScrollTo().performClick()
     onNodeWithText("Hide").assertExists()
+  }
+
+  @Test
+  fun `welcome lets the user choose ChatGPT, Gemini, or Both and adapts the guided steps`() = runComposeUiTest {
+    val sent = mutableListOf<GuiIntent>()
+    setContent { ProxenosTheme(false) { Box(Modifier.size(1000.dp, 760.dp)) {
+      Shell(GuiState(attachment = Attachment.Absent(Reason.NotAnswering),
+        setup = SetupProgress(client = SetupClient.Gemini), setupVisible = true), sent::add)
+    } } }
+    onNodeWithText("Your local work, in Gemini").assertExists()
+    onNodeWithText("Configure Gemini gateway").performScrollTo().performClick()
+    assertEquals(GuiIntent.SetupNavigate(SetupStep.Tunnel), sent.last())
+    onNodeWithText("Both").performScrollTo().performClick()
+    assertEquals(GuiIntent.SetupSelectClient(SetupClient.Both), sent.last())
   }
 }

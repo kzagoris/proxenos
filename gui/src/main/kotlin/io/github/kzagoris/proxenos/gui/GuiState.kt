@@ -25,8 +25,8 @@ import io.github.kzagoris.proxenos.frontend.Wording
 /** The sidebar's three places, in Ctrl+1/2/3 order (GUI-SPEC §4.1). */
 enum class Destination { Workspaces, Activity, Connection }
 
-/** The chain a ChatGPT call travels, each stage measured on its own (ADR 0009). */
-enum class Stage { Runtime, Tunnel, Connector }
+/** The chain a ChatGPT or Gemini call travels, each stage measured on its own (ADR 0009). */
+enum class Stage { Runtime, Tunnel, Connector, Gemini }
 
 enum class Registration { Rename, Move, Reconfirm, Forget }
 
@@ -70,6 +70,7 @@ data class GuiState(
   val setupTunnelMissing: Boolean = false,
   val setupInstallOutput: String = "",
   val stopConfirmation: Boolean = false,
+  val geminiEnableConfirmation: Boolean = false,
   val inFlight: ManagementAct<*>? = null,
   /** An act's outcome for the snackbar. */
   val notice: String? = null,
@@ -107,15 +108,38 @@ data class GuiState(
    * and the page disables whatever would ask for one, saying why.
    */
   fun setupLock(step: SetupStep): String? {
-    val selected = setup?.selected(snapshot)
+    val current = snapshot
+    val selected = setup?.selected(current)
     val ready = selected?.usable == true
+    val client = setup?.client ?: SetupClient.ChatGpt
+    val tunnelConnected = current?.runtime?.state == RuntimeState.Connected
+    val geminiListening = current?.gemini?.enabled == true &&
+      current.gemini.listener is io.github.kzagoris.proxenos.coreapi.GeminiListenerState.Listening
+    val connectionReady = when (client) {
+      SetupClient.ChatGpt -> tunnelConnected
+      SetupClient.Gemini -> geminiListening
+      SetupClient.Both -> tunnelConnected || geminiListening
+    }
+    val appConfirmed = when (client) {
+      SetupClient.ChatGpt -> current?.connectorUnconfirmed == false
+      SetupClient.Gemini -> current?.gemini?.catalogUnconfirmed == false
+      SetupClient.Both -> current?.connectorUnconfirmed == false || current?.gemini?.catalogUnconfirmed == false
+    }
     return when (step) {
       SetupStep.Welcome, SetupStep.Tunnel -> null
-      SetupStep.Workspace -> if (snapshot?.runtime?.state == RuntimeState.Connected) null else "Needs Tunnel · Connected"
+      SetupStep.Workspace -> if (connectionReady) null else when (client) {
+        SetupClient.ChatGpt -> "Needs Tunnel · Connected"
+        SetupClient.Gemini -> "Needs Gemini · Listening"
+        SetupClient.Both -> "Needs Tunnel · Connected or Gemini · Listening"
+      }
       SetupStep.ChatGPT, SetupStep.TryIt -> when {
-        snapshot == null -> "Needs the Runtime running"
+        current == null -> "Needs the Runtime running"
         !ready -> "Needs a Workspace at Read or higher"
-        step == SetupStep.TryIt && snapshot?.connectorUnconfirmed != false -> "Needs the plugin confirmed"
+        step == SetupStep.TryIt && !appConfirmed -> when (client) {
+          SetupClient.ChatGpt -> "Needs the plugin confirmed"
+          SetupClient.Gemini -> "Needs Gemini app confirmed"
+          SetupClient.Both -> "Needs a client app confirmed"
+        }
         else -> null
       }
     }
@@ -124,13 +148,18 @@ data class GuiState(
   val canStart: Boolean get() = attachment is Attachment.Absent && inFlight == null && !setupBusy
   val canStop: Boolean get() = snapshot != null && inFlight == null
   val canAdd: Boolean get() = snapshot != null && inFlight == null
-  val canConnect: Boolean get() = snapshot?.runtime?.state == RuntimeState.Disconnected && inFlight == null && !dialogOpen
-  val canDisconnect: Boolean get() = snapshot != null && snapshot?.runtime?.state != RuntimeState.Disconnected && inFlight == null && !dialogOpen
-  val canAcknowledgeConnector: Boolean get() = snapshot?.connectorUnconfirmed == true && inFlight == null && !dialogOpen
+  val canConnect: Boolean get() = snapshot?.openaiConfigured == true && snapshot?.runtime?.state == RuntimeState.Disconnected && inFlight == null && !dialogOpen
+  val canDisconnect: Boolean get() = snapshot?.openaiConfigured == true && snapshot?.runtime?.state != RuntimeState.Disconnected && inFlight == null && !dialogOpen
+  val canAcknowledgeConnector: Boolean get() = snapshot?.openaiConfigured == true && snapshot?.connectorUnconfirmed == true && inFlight == null && !dialogOpen
+  val canEnableGemini: Boolean get() = snapshot?.gemini?.let { it.configured && !it.enabled && !it.revocationPending } == true && inFlight == null && !dialogOpen
+  val canDisableGemini: Boolean get() = snapshot?.gemini?.enabled == true && inFlight == null && !dialogOpen
+  val canUnlinkGemini: Boolean get() = snapshot?.gemini?.let { it.configured && (it.bindingId != null || it.enabled) } == true && inFlight == null && !dialogOpen
+  val canConfirmGeminiRevocation: Boolean get() = snapshot?.gemini?.revocationPending == true && inFlight == null && !dialogOpen
+  val canAcknowledgeGeminiCatalog: Boolean get() = snapshot?.gemini?.let { it.configured && it.catalogUnconfirmed } == true && inFlight == null && !dialogOpen
   val selectedWorkspace: WorkspaceState? get() = snapshot?.workspaces?.find { it.workspace.id == workspace }
   /** Setting its level, opening a registration dialog or a Try form. */
   val canActOnWorkspace: Boolean get() = selectedWorkspace != null && inFlight == null && !dialogOpen
-  val dialogOpen: Boolean get() = stopConfirmation || adding || commandConfirmation != null || registration != null || trying != null ||
+  val dialogOpen: Boolean get() = stopConfirmation || geminiEnableConfirmation || adding || commandConfirmation != null || registration != null || trying != null ||
     stopCommandConfirmation != null
 
   /** A destination showing its detail, which Esc and the compact Back leave (GUI-SPEC §5). */
@@ -198,7 +227,9 @@ data class GuiState(
       val stillRunning = (next as? Attachment.Attached)?.snapshot?.running.orEmpty().mapTo(HashSet()) { it.entry }
       // A command that ended under its open Stop confirmation is not confirmed as though it ran.
       val ended = stopCommandConfirmation != null && attached && stopCommandConfirmation !in stillRunning
-      copy(attachment = next, stopConfirmation = stopConfirmation && attached, adding = adding && attached,
+      copy(attachment = next, stopConfirmation = stopConfirmation && attached,
+        geminiEnableConfirmation = geminiEnableConfirmation && attached,
+        adding = adding && attached,
         stopCommandConfirmation = stopCommandConfirmation.takeIf { it in stillRunning },
         outputs = outputs.filterKeys { it in stillRunning },
         noticeEntry = noticeEntry.takeIf { attached },
@@ -218,9 +249,9 @@ data class GuiState(
   fun after(intent: GuiIntent): GuiState = when (intent) {
     GuiIntent.OpenSetup -> if (dialogOpen || setup == null) this else copy(setupVisible = true)
     GuiIntent.FinishLater -> if (dialogOpen || setupBusy) this else copy(setupVisible = false)
-    GuiIntent.CheckSetup, GuiIntent.InstallTunnelClient, is GuiIntent.SetupNavigate, is GuiIntent.SetupAssociated, is GuiIntent.SetupChoose,
+    GuiIntent.CheckSetup, GuiIntent.InstallTunnelClient, is GuiIntent.SetupSelectClient, is GuiIntent.SetupNavigate, is GuiIntent.SetupAssociated, is GuiIntent.SetupChoose,
     GuiIntent.RefreshStartup, is GuiIntent.ConfigureStartup,
-    is GuiIntent.SaveCredentials, GuiIntent.SetupConfirmPlugin, GuiIntent.CompleteSetup -> this
+    is GuiIntent.SaveCredentials, GuiIntent.SetupConfirmPlugin, GuiIntent.SetupConfirmGeminiApp, GuiIntent.CompleteSetup -> this
     is GuiIntent.Show -> if (dialogOpen) this else copy(destination = intent.destination, setupVisible = false)
     is GuiIntent.ShowStage -> if (dialogOpen) this else copy(destination = Destination.Connection, stage = intent.stage, setupVisible = false)
     is GuiIntent.SelectWorkspace -> if (dialogOpen) this else copy(workspace = intent.id, destination = Destination.Workspaces)
@@ -234,6 +265,8 @@ data class GuiState(
     }
     GuiIntent.AskStop -> if (canStop && !dialogOpen) copy(stopConfirmation = true, refusal = null) else this
     GuiIntent.CancelStop -> copy(stopConfirmation = false, refusal = null)
+    GuiIntent.AskEnableGemini -> if (canEnableGemini && !dialogOpen) copy(geminiEnableConfirmation = true, refusal = null) else this
+    GuiIntent.CancelEnableGemini -> copy(geminiEnableConfirmation = false, refusal = null)
     GuiIntent.AddWorkspace -> if (canAdd && !dialogOpen) copy(adding = true, destination = Destination.Workspaces, refusal = null) else this
     GuiIntent.AskForget -> if (canActOnWorkspace) copy(registration = Registration.Forget, refusal = null) else this
     GuiIntent.AskReconfirm -> if (canActOnWorkspace && selectedWorkspace?.broken == true) copy(registration = Registration.Reconfirm, refusal = null) else this
@@ -252,7 +285,9 @@ data class GuiState(
     GuiIntent.DismissNotice -> copy(notice = null, noticeEntry = null)
     GuiIntent.ConfirmStopCommand, GuiIntent.Acknowledge,
     GuiIntent.StartRuntime, GuiIntent.ConfirmStop, GuiIntent.ConnectTunnel, GuiIntent.DisconnectTunnel,
-    GuiIntent.AcknowledgeConnector, GuiIntent.ConfirmCommand, is GuiIntent.Register, is GuiIntent.Rename, is GuiIntent.Move, GuiIntent.ConfirmReconfirm, GuiIntent.ConfirmForget,
+    GuiIntent.AcknowledgeConnector, GuiIntent.ConfirmEnableGemini, GuiIntent.DisableGemini,
+    GuiIntent.UnlinkGemini, GuiIntent.ConfirmGeminiRevocation, GuiIntent.AcknowledgeGeminiCatalog,
+    GuiIntent.ConfirmCommand, is GuiIntent.Register, is GuiIntent.Rename, is GuiIntent.Move, GuiIntent.ConfirmReconfirm, GuiIntent.ConfirmForget,
     is GuiIntent.Try -> this
   }
 
@@ -261,6 +296,7 @@ data class GuiState(
   /** One act in flight per window (GUI-SPEC §3.3); everything else stays live. */
   fun performing(act: ManagementAct<*>): GuiState =
     copy(inFlight = act, notice = null, noticeEntry = null, refusal = null, stopConfirmation = false,
+      geminiEnableConfirmation = false,
       stopCommandConfirmation = stopCommandConfirmation.takeUnless { act is ManagementAct.StopOperation },
       trying = if (act is ManagementAct.TryOperation<*>) trying?.copy(result = null) else trying)
 
@@ -285,8 +321,13 @@ data class GuiState(
       adding = adding && !(act is ManagementAct.Register && words == null),
       commandConfirmation = commandConfirmation.takeUnless { act is ManagementAct.SetLevel && words == null && it == act.id },
       refusal = words.takeIf { inDialog },
-      notice = if (act == ManagementAct.AcknowledgeConnector && words == null) Wording.CONNECTOR_ACKNOWLEDGED
-        else words.takeUnless { inDialog },
+      notice = when {
+        act == ManagementAct.AcknowledgeConnector && words == null -> Wording.CONNECTOR_ACKNOWLEDGED
+        act == ManagementAct.AcknowledgeGeminiCatalog && words == null -> Wording.GEMINI_CATALOG_ACKNOWLEDGED
+        act == ManagementAct.UnlinkGemini && words == null -> Wording.GEMINI_UNLINKED
+        act == ManagementAct.ConfirmGeminiRevocation && words == null -> Wording.GEMINI_REVOCATION_CONFIRMED
+        else -> words.takeUnless { inDialog }
+      },
       stopped = stopped || (act == ManagementAct.Stop && words == null),
     )
   }

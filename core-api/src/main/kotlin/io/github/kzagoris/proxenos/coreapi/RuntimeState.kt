@@ -79,3 +79,38 @@ data class TunnelComplaint(
   val mitigation: String?,
   val message: String?,
 )
+
+/** State of the local Gemini MCP Unix-socket listener. A bound socket proves local readiness only. */
+@Serializable
+sealed interface GeminiListenerState {
+  @Serializable
+  data object Disabled : GeminiListenerState
+
+  @Serializable
+  data object Listening : GeminiListenerState
+
+  @Serializable
+  data class Failed(val reason: String) : GeminiListenerState
+}
+
+/**
+ * Local state of the Gemini Chat surface, reported separately from OpenAI's tunnel Connected/Disconnect
+ * state. Starts disabled on new installations and upgrades.
+ */
+@Serializable
+data class GeminiStatus(
+  val configured: Boolean = false,
+  val enabled: Boolean = false,
+  val listener: GeminiListenerState = GeminiListenerState.Disabled,
+  /** Nonsecret local binding ID pinned in the gateway's X-Proxenos-Binding header; null when unlinked. */
+  val bindingId: String? = null,
+  /** When the current binding was created/linked, used to scope setup listing evidence. */
+  val linkedAt: Instant? = null,
+  /** True after local Unlink until the operator confirms external OAuth revocation at the gateway and issuer. */
+  val revocationPending: Boolean = false,
+  /** True until the user confirms Gemini's custom app reflects this Runtime's rendered Gemini catalog. */
+  val catalogUnconfirmed: Boolean = true,
+  val lastRootListingAt: Instant? = null,
+  val lastOperationAt: Instant? = null,
+  val socketPath: String? = null,
+)

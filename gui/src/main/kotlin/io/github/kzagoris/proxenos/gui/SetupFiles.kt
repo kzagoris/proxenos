@@ -46,6 +46,7 @@ class SetupFiles(private val environment: Map<String, String> = System.getenv())
     return try {
       val values = Properties().apply { Files.newBufferedReader(progressFile).use { load(it) } }
       SetupProgress(
+        client = SetupClient.entries.find { it.name == values.getProperty("client") } ?: SetupClient.ChatGpt,
         step = SetupStep.valueOf(values.getProperty("step", "Welcome")),
         tunnelPart = values.getProperty("tunnelPart", "0").toInt().coerceIn(0, 2),
         furthest = SetupStep.valueOf(values.getProperty("furthest", values.getProperty("step", "Welcome"))),
@@ -65,6 +66,7 @@ class SetupFiles(private val environment: Map<String, String> = System.getenv())
 
   fun saveProgress(progress: SetupProgress) {
     val values = Properties().apply {
+      setProperty("client", progress.client.name)
       setProperty("step", progress.step.name)
       setProperty("furthest", progress.furthest.name)
       setProperty("tunnelPart", progress.tunnelPart.toString())

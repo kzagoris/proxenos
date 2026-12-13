@@ -23,11 +23,11 @@ internal fun exportFile(op: Operation.ExportFile, workspace: Workspace, file: Pa
 
 internal suspend fun importAttachment(
   op: Operation.ImportAttachment, workspace: Workspace, file: Path,
-  registry: WorkspaceRegistry, downloads: AttachmentDownloads,
+  registry: WorkspaceRegistry, downloads: AttachmentDownloads, origin: Origin = Origin.ChatGpt,
 ): Outcome<AssetImported> {
   if (!Files.isDirectory(file.parent) || !Files.isWritable(file.parent)) return assetFailure("path", "The destination parent must already exist and be writable; no parents are created.")
   if (Files.exists(file, NOFOLLOW_LINKS) && !Files.isRegularFile(file, NOFOLLOW_LINKS)) return assetFailure("path", "The destination must be a regular file or a new file.")
-  val downloaded = downloads.read(op.file).valueOr { return it }
+  val downloaded = downloads.read(op.file, origin).valueOr { return it }
   val metadata = assetMetadata(op.path, downloaded.bytes) ?: return assetFailure("file", "Only PNG and PDF signatures are supported.")
   for (declared in listOfNotNull(op.file.mimeType, downloaded.mimeType)) {
     if (declared != "application/octet-stream" && declared != metadata.mimeType) return assetFailure("file", "Attachment MIME does not match its signature; no destination was changed.")

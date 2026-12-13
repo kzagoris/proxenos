@@ -3,8 +3,10 @@ package io.github.kzagoris.proxenos.frontend
 import io.github.kzagoris.proxenos.coreapi.AccessLevel
 import io.github.kzagoris.proxenos.coreapi.CommandReply
 import io.github.kzagoris.proxenos.coreapi.ConnectingWords
+import io.github.kzagoris.proxenos.coreapi.GeminiListenerState
 import io.github.kzagoris.proxenos.coreapi.Operation
 import io.github.kzagoris.proxenos.coreapi.OperationSpec
+import io.github.kzagoris.proxenos.coreapi.Origin
 import io.github.kzagoris.proxenos.coreapi.Outcome
 import io.github.kzagoris.proxenos.coreapi.RuntimeState
 import io.github.kzagoris.proxenos.coreapi.StopPhase
@@ -187,7 +189,8 @@ object Wording {
 
   const val BOOT_STARTUP: String =
     "Run Proxenos when this machine boots, before you log in, using your saved Workspace Access Levels. " +
-      "Your saved Connect or Disconnect choice is preserved."
+      "Your saved Connect or Disconnect choice and Gemini enablement are preserved (Gemini exposure before login " +
+      "is subject to gateway availability)."
 
   const val BOOT_ACCOUNT: String =
     "Enabling this keeps your account's background user manager running before login and after logout; " +
@@ -305,4 +308,59 @@ object Wording {
   /** ADR 0007: what Confirmed can be — the user's word, never a measurement. */
   const val CONNECTOR_CONFIRMED: String =
     "Confirmed by your word. Nothing on this machine can check the connector: a connector made again and one never made read the same here."
+
+  /** Exhaustive label for every Operation Origin. */
+  fun origin(origin: Origin): String = when (origin) {
+    Origin.ChatGpt -> "ChatGPT"
+    Origin.Gemini -> "Gemini"
+    Origin.Frontend -> "Frontend"
+  }
+
+  /** Local Gemini listener state wording. A bound socket proves local readiness only. */
+  fun geminiListener(state: GeminiListenerState): String = when (state) {
+    GeminiListenerState.Disabled -> "Disabled"
+    GeminiListenerState.Listening -> "Listening"
+    is GeminiListenerState.Failed -> "Failed"
+  }
+
+  /** Which remote clients a Workspace Access Level change applies to. */
+  fun affectedClients(openaiConfigured: Boolean, geminiEnabled: Boolean): String = when {
+    openaiConfigured && geminiEnabled -> "Applies to both ChatGPT and Gemini."
+    geminiEnabled -> "Applies to Gemini."
+    openaiConfigured -> "Applies to ChatGPT."
+    else -> "No remote client is currently active."
+  }
+
+  /** Complete exposure shown before confirming local Gemini enablement. */
+  fun enableGeminiExposure(workspaces: List<WorkspaceState>): List<String> = buildList {
+    add("Enable Gemini Chat access on this Runtime?")
+    add(
+      "Enabling Gemini authorizes one owner (via your local HTTPS gateway) to use all current and future " +
+        "Workspaces at their actual Access Levels. Gemini Chat History may retain returned file contents and outputs, " +
+        "and previously returned data cannot be recalled.",
+    )
+    add(
+      "Any Workspace at Command grants the full authority of your Linux account (wider than its Root). " +
+        "If Start Runtime at boot is also enabled, Gemini exposes Workspaces before login subject to gateway availability.",
+    )
+    if (workspaces.isEmpty()) {
+      add("Current Workspaces: none registered.")
+    } else {
+      add("Current Workspaces:")
+      workspaces.forEach { state ->
+        val brokenNote = if (state.broken) " (Broken)" else ""
+        add("  ${state.workspace.name}: ${state.workspace.root} — ${state.workspace.accessLevel}$brokenNote")
+      }
+    }
+  }
+
+  const val GEMINI_CATALOG_ACKNOWLEDGED: String =
+    "Recorded your word that Gemini's custom app reflects this Runtime's current catalog. Nothing here checked Gemini."
+
+  const val GEMINI_UNLINKED: String =
+    "Local Gemini owner binding invalidated and listener closed. External revocation remains pending until you " +
+      "revoke the grant and sessions at the gateway and issuer and confirm revocation."
+
+  const val GEMINI_REVOCATION_CONFIRMED: String =
+    "External revocation confirmed. You may now enable Gemini to generate a fresh binding ID."
 }

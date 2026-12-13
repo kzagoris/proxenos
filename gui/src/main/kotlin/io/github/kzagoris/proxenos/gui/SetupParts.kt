@@ -114,11 +114,11 @@ internal fun StepRail(progress: SetupProgress, lock: (SetupStep) -> String?, ena
           .pressable(reachable) { navigate(step) }.padding(horizontal = INSET),
           verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
           StepCircle(mark, index + 1, CIRCLE)
-          StepLabel(step.label, mark, MaterialTheme.typography.bodyMedium, dim = !reachable)
+          StepLabel(step.labelFor(progress.client), mark, MaterialTheme.typography.bodyMedium, dim = !reachable)
         }
         if (locked != null) Text(locked, Modifier.padding(start = INSET + CIRCLE + 10.dp, bottom = 2.dp),
           style = MaterialTheme.typography.bodySmall, color = colours.onSurfaceVariant)
-        if (step == SetupStep.Tunnel) Column(Modifier.padding(start = INSET + CIRCLE + 10.dp, top = 2.dp, bottom = 2.dp)) {
+        if (step == SetupStep.Tunnel && progress.client.includesChatGpt) Column(Modifier.padding(start = INSET + CIRCLE + 10.dp, top = 2.dp, bottom = 2.dp)) {
           TUNNEL_PARTS.forEachIndexed { part, label ->
             val partMark = progress.partMark(part)
             Row(Modifier.height(24.dp), verticalAlignment = Alignment.CenterVertically,
@@ -159,7 +159,7 @@ private fun PartDot(mark: Mark) {
 /** The steps in one line, for a narrow window: circles joined by short lines. */
 @Composable
 internal fun StepTrack(progress: SetupProgress, lock: (SetupStep) -> String?, enabled: Boolean, navigate: (SetupStep) -> Unit) {
-  Track(SetupStep.entries.mapIndexed { index, step -> step.label to progress.mark(index) },
+  Track(SetupStep.entries.mapIndexed { index, step -> step.labelFor(progress.client) to progress.mark(index) },
     reachable = { progress.opens(it, enabled, lock) },
     select = { navigate(SetupStep.entries[it]) },
     modifier = Modifier.horizontalScroll(rememberScrollState()))
@@ -270,15 +270,29 @@ internal fun ValueCard(values: List<Pair<String, String>>) = SelectionContainer 
   }
 }
 
-/** This machine — tunnel — ChatGPT, as a picture of the route; it measures nothing. */
+/** This machine — tunnel / local gateway — ChatGPT or Gemini, as a picture of the route; it measures nothing. */
 @Composable
-internal fun ConnectionDiagram() = Shaded {
+internal fun ConnectionDiagram(client: SetupClient = SetupClient.ChatGpt) = Shaded {
   Row(Modifier.padding(vertical = 6.dp)) {
     DiagramNode(Res.drawable.computer, "This machine", "Proxenos + your Workspaces")
     DiagramLink()
-    DiagramNode(Res.drawable.cloud, "Secure tunnel", "Outbound connection to OpenAI")
-    DiagramLink()
-    DiagramNode(Res.drawable.extension, "ChatGPT", "Your Proxenos plugin")
+    when (client) {
+      SetupClient.ChatGpt -> {
+        DiagramNode(Res.drawable.cloud, "Secure tunnel", "Outbound connection to OpenAI")
+        DiagramLink()
+        DiagramNode(Res.drawable.extension, "ChatGPT", "Your Proxenos plugin")
+      }
+      SetupClient.Gemini -> {
+        DiagramNode(Res.drawable.cloud, "HTTPS gateway", "Local gateway + Unix socket")
+        DiagramLink()
+        DiagramNode(Res.drawable.smart_toy, "Gemini", "Connected Apps custom MCP")
+      }
+      SetupClient.Both -> {
+        DiagramNode(Res.drawable.cloud, "Tunnel & gateway", "OpenAI tunnel + local gateway")
+        DiagramLink()
+        DiagramNode(Res.drawable.extension, "ChatGPT & Gemini", "Shared Runtime & Access Levels")
+      }
+    }
   }
 }
 

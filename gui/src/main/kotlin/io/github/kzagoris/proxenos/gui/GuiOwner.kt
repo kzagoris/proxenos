@@ -39,12 +39,14 @@ sealed interface GuiIntent {
   data object FinishLater : GuiIntent
   data object CheckSetup : GuiIntent
   data object InstallTunnelClient : GuiIntent
+  data class SetupSelectClient(val client: SetupClient) : GuiIntent
   data class SetupNavigate(val step: SetupStep, val tunnelPart: Int = 0, val tunnelId: String? = null) : GuiIntent
   data class SetupAssociated(val associated: Boolean) : GuiIntent
   data class SetupChoose(val id: WorkspaceId) : GuiIntent
   // A plain class deliberately has no generated toString carrying the key.
   class SaveCredentials(val tunnelId: String, val runtimeKey: String) : GuiIntent
   data object SetupConfirmPlugin : GuiIntent
+  data object SetupConfirmGeminiApp : GuiIntent
   data object CompleteSetup : GuiIntent
   data class Show(val destination: Destination) : GuiIntent
   data class ShowStage(val stage: Stage) : GuiIntent
@@ -62,6 +64,13 @@ sealed interface GuiIntent {
   data object ConnectTunnel : GuiIntent
   data object DisconnectTunnel : GuiIntent
   data object AcknowledgeConnector : GuiIntent
+  data object AskEnableGemini : GuiIntent
+  data object CancelEnableGemini : GuiIntent
+  data object ConfirmEnableGemini : GuiIntent
+  data object DisableGemini : GuiIntent
+  data object UnlinkGemini : GuiIntent
+  data object ConfirmGeminiRevocation : GuiIntent
+  data object AcknowledgeGeminiCatalog : GuiIntent
   data object AddWorkspace : GuiIntent
   data object CancelAdd : GuiIntent
   data object AskRename : GuiIntent
@@ -137,7 +146,8 @@ class GuiOwner(
         scope.launch { poll() }
         // Credential entry is part of onboarding; attach to an existing Runtime, but do not
         // launch an absent one just to receive its terminal-wizard diagnostic (ADR 0012).
-        attach(startIfAbsent = setupFiles == null || current.value.setupHasCredentials)
+        val geminiReady = withContext(Dispatchers.IO) { io.github.kzagoris.proxenos.frontend.LocalSetup().geminiConfigured() }
+        attach(startIfAbsent = setupFiles == null || current.value.setupHasCredentials || geminiReady)
       }
     }
   }
@@ -158,6 +168,9 @@ class GuiOwner(
         }
         GuiIntent.CheckSetup -> if (!state.setupBusy) checkSetup()
         GuiIntent.InstallTunnelClient -> installTunnelClient()
+        is GuiIntent.SetupSelectClient -> if (!state.setupBusy && !state.dialogOpen) {
+          state.setup?.let { changeSetup(it.copy(client = intent.client)) }
+        }
         is GuiIntent.SetupAssociated -> state.setup?.let { changeSetup(it.copy(associated = intent.associated)) }
         is GuiIntent.SetupChoose -> if (state.snapshot?.workspaces?.any { it.workspace.id == intent.id && it.usable } == true)
           state.setup?.let { changeSetup(it.copy(workspace = intent.id.value, waitingSince = null, completed = false)) }
@@ -169,6 +182,14 @@ class GuiOwner(
             awaitingPluginConfirmation = current.value.notice == Wording.CONNECTOR_ACKNOWLEDGED
           } else awaitingPluginConfirmation = state.snapshot != null
           advanceConfirmedPlugin()
+        }
+        GuiIntent.SetupConfirmGeminiApp -> if (state.setup?.selected(state.snapshot)?.usable == true && state.inFlight == null) {
+          if (state.snapshot?.gemini?.catalogUnconfirmed == true) {
+            perform(ManagementAct.AcknowledgeGeminiCatalog)
+          }
+          if (current.value.snapshot?.gemini?.catalogUnconfirmed == false) {
+            navigateSetup(GuiIntent.SetupNavigate(SetupStep.TryIt))
+          }
         }
         GuiIntent.CompleteSetup -> state.setup?.takeIf { it.evidence(state.snapshot) != null }?.let {
           changeSetup(it.copy(completed = true))
@@ -182,6 +203,11 @@ class GuiOwner(
         GuiIntent.ConnectTunnel -> if (state.canConnect) perform(ManagementAct.Connect)
         GuiIntent.DisconnectTunnel -> if (state.canDisconnect) perform(ManagementAct.Disconnect)
         GuiIntent.AcknowledgeConnector -> if (state.canAcknowledgeConnector) perform(ManagementAct.AcknowledgeConnector)
+        GuiIntent.ConfirmEnableGemini -> if (state.geminiEnableConfirmation && state.inFlight == null) perform(ManagementAct.EnableGemini)
+        GuiIntent.DisableGemini -> if (state.canDisableGemini) perform(ManagementAct.DisableGemini)
+        GuiIntent.UnlinkGemini -> if (state.canUnlinkGemini) perform(ManagementAct.UnlinkGemini)
+        GuiIntent.ConfirmGeminiRevocation -> if (state.canConfirmGeminiRevocation) perform(ManagementAct.ConfirmGeminiRevocation)
+        GuiIntent.AcknowledgeGeminiCatalog -> if (state.canAcknowledgeGeminiCatalog) perform(ManagementAct.AcknowledgeGeminiCatalog)
         is GuiIntent.SetLevel -> if (state.canActOnWorkspace) {
           val workspace = state.selectedWorkspace!!.workspace
           if (intent.level == AccessLevel.Command) current.value = state.after(intent)

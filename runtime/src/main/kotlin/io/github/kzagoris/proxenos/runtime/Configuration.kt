@@ -15,33 +15,29 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * What `main()` starts from: the core's [RuntimeConfig], the logical host the MCP server and
- * the tunnel child are both derived from, and the credential, which travels beside the config
- * and never inside it.
+ * What `main()` starts from: the core's [RuntimeConfig], the logical hosts for OpenAI and Gemini
+ * MCP servers, and the optional OpenAI credential, which travels beside the config and never inside it.
  */
 data class Configuration(
   val config: RuntimeConfig,
   val logicalHost: LogicalHost,
-  val credentials: TunnelCredentials,
+  val credentials: TunnelCredentials?,
+  val geminiLogicalHost: LogicalHost = LogicalHost(RuntimeConfig.DEFAULT_GEMINI_LOGICAL_HOST),
 )
 
 /**
- * Sources the Runtime's configuration, and **the user supplies exactly one thing**:
- * the credentials file. Everything else has a default.
+ * Sources the Runtime's configuration. Supports:
+ * - OpenAI-only (the default when credentials exist and Gemini is not configured),
+ * - Dual-client (both OpenAI and Gemini configured concurrently),
+ * - Gemini-only (no OpenAI credentials or OpenAI-specific config, with `gemini_socket` and
+ *   `gemini_gateway_uid` configured).
  *
- * Precedence, lowest first: the defaults, then `config.toml` beside the
- * credentials file, then environment variables. `config.toml` may override any path or tunable
- * and never the credential. The environment may override paths only, and never the credential
- * either — a key in a shell profile or a unit file is a key in a backup — so
- * `CONTROL_PLANE_API_KEY` in the Runtime's own environment is not read here at all.
- *
- * [environment] is taken rather than reached for, so a test can build a machine without
- * touching the one it runs on.
+ * Invalid explicitly enabled configurations are always refused rather than silently falling back
+ * to another client.
  */
 fun sourceConfiguration(environment: Map<String, String>): Configuration = refusingToStart {
   val configDirectory = ConfigToml.directory(environment)
-  // Read first, and from the one place the wizard writes: nothing overrides where it lives.
-  val credentials = readCredentials(configDirectory.resolve("credentials"))
+  val credentialsFile = configDirectory.resolve("credentials")
 
   // A GUI-only setting must not refuse a Runtime start, even when its value is invalid.
   val toml = ConfigToml.read(environment, ignored = "gui_scale")
@@ -52,26 +48,103 @@ fun sourceConfiguration(environment: Map<String, String>): Configuration = refus
 
   val stateDirectory = stateDirectory(toml, environment)
   val runtimeDirectory = environment.absolutePath("XDG_RUNTIME_DIR")?.resolve(APP)
-  val mcpSocket = path("mcp_socket", "PROXENOS_MCP_SOCKET") { runtimeDirectory?.resolve("mcp.sock") } ?: throw StartRefused(
-    "XDG_RUNTIME_DIR is not set, and it is where the Runtime puts its sockets by default. Start " +
-      "it from a login session, or set mcp_socket and control_socket in $tomlFile.",
-  )
-  // The tunnel child is told the MCP socket inside a comma-separated flag, so a
-  // comma in the path would be read as the start of another field.
-  if (',' in mcpSocket.toString()) throw StartRefused("The MCP socket path $mcpSocket contains a comma, which the tunnel child's --mcp.server-url flag cannot carry.")
-  // Resolved as every frontend resolves it, so the socket bound here is the one they dial.
   val controlSocket = ControlSocket.resolve(toml, environment)
-  val tunnelExecutable = TunnelClient.configured(toml, environment)
-    ?.also { if (!Files.isExecutable(it)) throw StartRefused("The tunnel executable $it does not exist or cannot be run.") }
-    ?: TunnelClient.search(environment, stateDirectory) ?: throw StartRefused(
-      "No ${TunnelClient.NAME} on PATH and none at ${TunnelClient.tools(stateDirectory)}. Install the official " +
-        "executable in either place, or name it with tunnel_client in config.toml.",
-    )
 
-  val defaults = RuntimeConfig(stateDirectory, mcpSocket, controlSocket, tunnelExecutable = tunnelExecutable)
+  // Gemini configuration (optional). If either gemini_socket or gemini_gateway_uid is set, both are required.
+  val geminiSocket = path("gemini_socket", "PROXENOS_GEMINI_SOCKET") { null }
+  val geminiGatewayUid = toml.count("gemini_gateway_uid")
+    ?: environment["PROXENOS_GEMINI_GATEWAY_UID"]?.takeIf { it.isNotEmpty() }?.let { raw ->
+      raw.toIntOrNull()?.takeIf { it >= 1 }
+        ?: throw StartRefused("PROXENOS_GEMINI_GATEWAY_UID must be a non-root numeric UID (>= 1).")
+    }
+  val geminiLogicalHostRaw = toml.text("gemini_logical_host")
+  val geminiAllowedOrigins = toml.text("gemini_allowed_origins")
+    ?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+  val geminiTrustedHosts = toml.text("gemini_trusted_hosts")
+    ?.split(',')?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
+  val geminiCommandBudget = toml.duration("gemini_command_budget_seconds") { it.seconds }
+  val geminiSearchBudget = toml.duration("gemini_search_budget_seconds") { it.seconds }
+  val geminiGitBudget = toml.duration("gemini_git_budget_seconds") { it.seconds }
+  val geminiReservationQuota = toml.count("gemini_reservation_quota")
+  val geminiMaxBodyBytes = toml.count("gemini_max_body_bytes")?.toLong()
+
+  val anyGeminiKeySet = geminiSocket != null || geminiGatewayUid != null || geminiLogicalHostRaw != null ||
+    geminiAllowedOrigins.isNotEmpty() || geminiTrustedHosts.isNotEmpty() || geminiCommandBudget != null ||
+    geminiSearchBudget != null || geminiGitBudget != null || geminiReservationQuota != null || geminiMaxBodyBytes != null
+  if (anyGeminiKeySet) {
+    if (geminiSocket == null) {
+      throw StartRefused("Gemini settings require gemini_socket (or PROXENOS_GEMINI_SOCKET) in $tomlFile.")
+    }
+    if (geminiGatewayUid == null) {
+      throw StartRefused("Gemini settings require gemini_gateway_uid (a non-root numeric UID) in $tomlFile.")
+    }
+  }
+  val geminiConfigured = geminiSocket != null && geminiGatewayUid != null
+
+  // OpenAI configuration: read explicit keys first to detect whether OpenAI was explicitly requested.
+  val explicitMcpSocket = path("mcp_socket", "PROXENOS_MCP_SOCKET") { null }
+  val explicitTunnelClient = TunnelClient.configured(toml, environment)
+  val explicitTunnelHealthSocket = toml.path("tunnel_health_socket")
+  val explicitTunnelHealthUrlFile = toml.path("tunnel_health_url_file")
+  val explicitPollTimeout = toml.duration("tunnel_poll_timeout_seconds") { it.seconds }
+    ?.also { if (it > MAX_POLL_TIMEOUT) throw StartRefused("tunnel_poll_timeout_seconds in $tomlFile is $it; tunnel-client accepts at most $MAX_POLL_TIMEOUT.") }
+  val explicitPollGuardrail = toml.duration("tunnel_poll_deadline_guardrail_seconds") { it.seconds }
+  val openaiExplicitlyConfigured = Files.exists(credentialsFile) ||
+    explicitMcpSocket != null || explicitTunnelClient != null ||
+    explicitTunnelHealthSocket != null || explicitTunnelHealthUrlFile != null ||
+    explicitPollTimeout != null || explicitPollGuardrail != null
+
+  val requireOpenAi = openaiExplicitlyConfigured || !geminiConfigured
+
+  val credentials: TunnelCredentials?
+  val mcpSocket: Path?
+  val tunnelExecutable: Path?
+  val tunnelHealthSocket: Path?
+  val tunnelHealthUrlFile: Path?
+
+  if (requireOpenAi) {
+    credentials = readCredentials(credentialsFile)
+    mcpSocket = explicitMcpSocket ?: runtimeDirectory?.resolve("mcp.sock") ?: throw StartRefused(
+      "XDG_RUNTIME_DIR is not set, and it is where the Runtime puts its sockets by default. Start " +
+        "it from a login session, or set mcp_socket and control_socket in $tomlFile.",
+    )
+    // The tunnel child is told the MCP socket inside a comma-separated flag, so a
+    // comma in the path would be read as the start of another field.
+    if (',' in mcpSocket.toString()) {
+      throw StartRefused("The MCP socket path $mcpSocket contains a comma, which the tunnel child's --mcp.server-url flag cannot carry.")
+    }
+    tunnelExecutable = explicitTunnelClient
+      ?.also { if (!Files.isExecutable(it)) throw StartRefused("The tunnel executable $it does not exist or cannot be run.") }
+      ?: TunnelClient.search(environment, stateDirectory) ?: throw StartRefused(
+        "No ${TunnelClient.NAME} on PATH and none at ${TunnelClient.tools(stateDirectory)}. Install the official " +
+          "executable in either place, or name it with tunnel_client in config.toml.",
+      )
+    tunnelHealthSocket = explicitTunnelHealthSocket ?: mcpSocket.resolveSibling("tunnel-health.sock")
+    tunnelHealthUrlFile = explicitTunnelHealthUrlFile ?: mcpSocket.resolveSibling("tunnel-health.url")
+  } else {
+    credentials = null
+    mcpSocket = null
+    tunnelExecutable = null
+    tunnelHealthSocket = null
+    tunnelHealthUrlFile = null
+  }
+
+  val logicalHost = toml.text("logical_host")?.let { logicalHost(it, "logical_host", tomlFile) } ?: LogicalHost()
+  val geminiLogicalHost = geminiLogicalHostRaw?.let { logicalHost(it, "gemini_logical_host", tomlFile) }
+    ?: LogicalHost(RuntimeConfig.DEFAULT_GEMINI_LOGICAL_HOST)
+
+  val defaults = RuntimeConfig(
+    stateDirectory = stateDirectory,
+    mcpSocket = mcpSocket,
+    controlSocket = controlSocket,
+    tunnelHealthSocket = tunnelHealthSocket,
+    tunnelHealthUrlFile = tunnelHealthUrlFile,
+    tunnelExecutable = tunnelExecutable,
+    geminiSocket = geminiSocket,
+    geminiGatewayUid = geminiGatewayUid,
+    geminiLogicalHost = geminiLogicalHost.name,
+  )
   val config = defaults.copy(
-    tunnelHealthSocket = toml.path("tunnel_health_socket") ?: defaults.tunnelHealthSocket,
-    tunnelHealthUrlFile = toml.path("tunnel_health_url_file") ?: defaults.tunnelHealthUrlFile,
     commandBudget = toml.duration("command_budget_seconds") { it.seconds } ?: defaults.commandBudget,
     killGrace = toml.duration("kill_grace_seconds") { it.seconds } ?: defaults.killGrace,
     commandConcurrency = toml.count("command_concurrency") ?: defaults.commandConcurrency,
@@ -79,15 +152,29 @@ fun sourceConfiguration(environment: Map<String, String>): Configuration = refus
     deliveryRecordQuota = toml.count("delivery_record_quota") ?: defaults.deliveryRecordQuota,
     deliveryKeyQuota = toml.count("delivery_key_quota") ?: defaults.deliveryKeyQuota,
     activityRetention = toml.duration("activity_retention_days") { it.days } ?: defaults.activityRetention,
-    tunnelPollTimeout = toml.duration("tunnel_poll_timeout_seconds") { it.seconds }
-      ?.also { if (it > MAX_POLL_TIMEOUT) throw StartRefused("tunnel_poll_timeout_seconds in $tomlFile is $it; tunnel-client accepts at most $MAX_POLL_TIMEOUT.") }
-      ?: defaults.tunnelPollTimeout,
-    tunnelPollGuardrail = toml.duration("tunnel_poll_deadline_guardrail_seconds") { it.seconds } ?: defaults.tunnelPollGuardrail,
+    tunnelPollTimeout = explicitPollTimeout ?: defaults.tunnelPollTimeout,
+    tunnelPollGuardrail = explicitPollGuardrail ?: defaults.tunnelPollGuardrail,
+    geminiAllowedOrigins = geminiAllowedOrigins,
+    geminiTrustedHosts = geminiTrustedHosts,
+    geminiCommandBudget = geminiCommandBudget ?: defaults.geminiCommandBudget,
+    geminiSearchBudget = geminiSearchBudget ?: defaults.geminiSearchBudget,
+    geminiGitBudget = geminiGitBudget ?: defaults.geminiGitBudget,
+    geminiReservationQuota = geminiReservationQuota ?: defaults.geminiReservationQuota,
+    geminiMaxBodyBytes = geminiMaxBodyBytes ?: defaults.geminiMaxBodyBytes,
   )
-  listOf(config.mcpSocket, config.controlSocket, config.tunnelHealthSocket).forEach(::refuseUnbindable)
-  val logicalHost = toml.text("logical_host")?.let { logicalHost(it, tomlFile) } ?: LogicalHost()
+
+  val geminiInternalSocket = if (geminiConfigured) controlSocket.resolveSibling("gemini-internal.sock") else null
+  val sockets = listOfNotNull(
+    config.mcpSocket?.let { "mcp_socket" to it },
+    "control_socket" to config.controlSocket,
+    config.tunnelHealthSocket?.let { "tunnel_health_socket" to it },
+    config.geminiSocket?.let { "gemini_socket" to it },
+    geminiInternalSocket?.let { "gemini_internal_socket" to it },
+  )
+  sockets.forEach { (_, socket) -> refuseUnbindable(socket) }
+  refuseSocketCollisions(sockets)
   toml.refuseUnread(SETTINGS)
-  Configuration(config, logicalHost, credentials)
+  Configuration(config, logicalHost, credentials, geminiLogicalHost)
 }
 
 /**
@@ -116,6 +203,9 @@ private val SETTINGS = listOf(
   "command_concurrency", "delivery_retention_minutes", "delivery_record_quota",
   "delivery_key_quota", "activity_retention_days", "tunnel_poll_timeout_seconds",
   "tunnel_poll_deadline_guardrail_seconds", "gui_scale",
+  "gemini_socket", "gemini_gateway_uid", "gemini_logical_host", "gemini_allowed_origins",
+  "gemini_trusted_hosts", "gemini_command_budget_seconds", "gemini_search_budget_seconds",
+  "gemini_git_budget_seconds", "gemini_reservation_quota", "gemini_max_body_bytes",
 )
 
 /** tunnel-client's own cap on its long-poll wait (ADR 0005). */
@@ -124,16 +214,11 @@ private val MAX_POLL_TIMEOUT = 10.minutes
 /** A hostname and nothing else: no scheme, no port, no path. */
 private val HOSTNAME = Regex("[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*")
 
-/**
- * The one value both ends of the tunnel coupling are derived from. An override
- * replaces the host and nothing else: the scheme stays `http://`, because the tunnel child
- * terminates no TLS on the way to a Unix socket.
- */
-private fun logicalHost(value: String, tomlFile: Path): LogicalHost {
+private fun logicalHost(value: String, key: String, tomlFile: Path): LogicalHost {
   if (!HOSTNAME.matches(value)) throw StartRefused(
-    "logical_host in $tomlFile must be a bare hostname. The Runtime builds http://<host>/mcp " +
-      "from it for the tunnel child and allows exactly <host> on the MCP server, so a scheme, " +
-      "port or path here would be the one thing that makes the two disagree.",
+    "$key in $tomlFile must be a bare hostname. The Runtime builds http://<host>/mcp " +
+      "from it and allows exactly <host> on the MCP server, so a scheme, " +
+      "port or path here would make the two disagree.",
   )
   return LogicalHost(value)
 }
@@ -147,6 +232,17 @@ private fun refuseUnbindable(socket: Path) {
     "The socket path $socket is longer than the $SUN_PATH_BYTES bytes Linux allows a Unix socket " +
       "path, so it cannot be bound. Move it somewhere shorter in config.toml.",
   )
+}
+
+private fun refuseSocketCollisions(sockets: List<Pair<String, Path>>) {
+  val seen = HashMap<Path, String>()
+  for ((name, path) in sockets) {
+    val normalized = path.toAbsolutePath().normalize()
+    val previous = seen.put(normalized, name)
+    if (previous != null) {
+      throw StartRefused("Socket collision: $previous and $name both resolve to $normalized. Configure distinct socket paths.")
+    }
+  }
 }
 
 private const val SUN_PATH_BYTES = 108

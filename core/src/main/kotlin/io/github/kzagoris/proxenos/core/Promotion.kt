@@ -126,7 +126,9 @@ internal class CommandRuntime(
     workspace: String,
     op: Operation.RunCommand,
     execution: CommandExecution,
-  ): InFlightCommand = InFlightCommand(entry, workspace, op, execution, sequence.incrementAndGet())
+    origin: Origin = Origin.ChatGpt,
+    ownerBinding: String? = null,
+  ): InFlightCommand = InFlightCommand(entry, workspace, op, execution, sequence.incrementAndGet(), origin, ownerBinding)
     .also { commands[entry.value] = it }
 
   /**
@@ -208,8 +210,16 @@ internal class CommandRuntime(
   /**
    * `get_result`. The Access Level was re-checked by the pipeline above, which is what
    * closes the collecting route when a Workspace drops below Command.
+   *
+   * Ownership and promotion are verified in BOTH paths before comparing Workspace names or
+   * recording a claim, so foreign or invalid Handles look unknown (`NoSuchHandle`).
    */
-  fun collect(op: Operation.GetResult, workspace: Workspace): Outcome<Collected> {
+  fun collect(
+    op: Operation.GetResult,
+    workspace: Workspace,
+    callerOrigin: Origin = Origin.ChatGpt,
+    callerBinding: String? = null,
+  ): Outcome<Collected> {
     if (op.handle.isBlank()) return Outcome.Failed(
       Failure.InvalidArgument("handle"),
       "This Operation failed and changed nothing: handle is required and cannot be blank.",
@@ -220,6 +230,7 @@ internal class CommandRuntime(
       // A command still inside its own call was never promoted, so no Handle for it exists and
       // one presented here names nothing this Runtime handed out.
       if (!held.promoted) return noSuchHandle(op.handle)
+      if (!ownsHandle(held.origin, held.ownerBinding, callerOrigin, callerBinding)) return noSuchHandle(op.handle)
       if (held.workspace != workspace.name) return notHere(op.handle, workspace.name)
       val outcome = held.outcome ?: return Outcome.Ok(Collected.StillRunning(handle, held.report()))
       // Collecting is what settles the Unclaimed entry: a later arrival carries the outcome
@@ -230,7 +241,17 @@ internal class CommandRuntime(
       return Outcome.Ok(Collected.Reached(handle, outcome))
     }
     // Not held: the Handle names an entry in the account, which is what it named all along.
-    val entry = activity.entry(handle.entry) ?: return noSuchHandle(op.handle)
+    val ownership = activity.entryWithOwnership(handle.entry) ?: return noSuchHandle(op.handle)
+    val entry = ownership.entry
+    if (entry.tool != "run_command") return noSuchHandle(op.handle)
+    // For Gemini, require an explicit durable promotion fact and matching owner binding;
+    // never infer Gemini ownership for historical entries.
+    if ((callerOrigin == Origin.Gemini || entry.origin == Origin.Gemini) && !ownership.promoted) {
+      return noSuchHandle(op.handle)
+    }
+    if (!ownsHandle(entry.origin, ownership.ownerBinding, callerOrigin, callerBinding)) {
+      return noSuchHandle(op.handle)
+    }
     if (entry.workspace != workspace.name) return notHere(op.handle, workspace.name)
     // Lost carries nothing through — there is no result to carry — so it stays unresolved until
     // the user acknowledges it, which is the one route left once the Runtime that ran it is gone.
@@ -238,6 +259,18 @@ internal class CommandRuntime(
       activity.delivery(entry.id, carried = true)
     }
     return Outcome.Ok(Collected.Recorded(handle, entry))
+  }
+
+  private fun ownsHandle(
+    entryOrigin: Origin,
+    entryBinding: String?,
+    callerOrigin: Origin,
+    callerBinding: String?,
+  ): Boolean = if (callerOrigin == Origin.Gemini || entryOrigin == Origin.Gemini) {
+    entryOrigin == Origin.Gemini && callerOrigin == Origin.Gemini &&
+      entryBinding != null && entryBinding == callerBinding
+  } else {
+    true
   }
 
   /**
@@ -385,6 +418,8 @@ internal class InFlightCommand(
   val execution: CommandExecution,
   /** Arrival order, which is what "oldest result" means when results are evicted. */
   val order: Long,
+  val origin: Origin = Origin.ChatGpt,
+  val ownerBinding: String? = null,
 ) {
   private val since = TimeSource.Monotonic.markNow()
   val startedAt: Instant = Instant.now()

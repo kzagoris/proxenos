@@ -27,6 +27,8 @@ import kotlinx.coroutines.delay
 
 private const val PLATFORM = "https://platform.openai.com/settings/organization/tunnels"
 private const val CHATGPT = "https://chatgpt.com/"
+private const val GEMINI = "https://gemini.google.com/"
+private const val GEMINI_CUSTOM_APP_GUIDE = "https://support.google.com/gemini/answer/17209137?hl=en"
 
 /** A page of the flow: a step, and for Tunnel which of its three parts. Ordered as the flow runs. */
 private data class SetupPage(val step: SetupStep, val part: Int) : Comparable<SetupPage> {
@@ -72,13 +74,29 @@ internal fun SetupPane(state: GuiState, send: (GuiIntent) -> Unit, chooser: Fold
                 state.setupError?.let { key(it) { Appear { SetupNote(it, Tone.Warn) } } }
                 when (shown.step) {
                   SetupStep.Welcome -> SetupWelcome(state, send)
-                  SetupStep.Tunnel -> SetupTunnel(state, send, shown.part, tunnelId) { tunnelId = it }
+                  SetupStep.Tunnel -> when (progress.client) {
+                    SetupClient.ChatGpt -> SetupTunnel(state, send, shown.part, tunnelId) { tunnelId = it }
+                    SetupClient.Gemini -> SetupGeminiGateway(state, send)
+                    SetupClient.Both -> {
+                      SetupTunnel(state, send, shown.part, tunnelId) { tunnelId = it }
+                      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                      SetupGeminiGateway(state, send, embedded = true)
+                    }
+                  }
                   SetupStep.Workspace -> SetupWorkspace(state, send, chooser)
-                  SetupStep.ChatGPT -> SetupChatGPT(state, send)
+                  SetupStep.ChatGPT -> when (progress.client) {
+                    SetupClient.ChatGpt -> SetupChatGPT(state, send)
+                    SetupClient.Gemini -> SetupGeminiApp(state, send)
+                    SetupClient.Both -> {
+                      SetupChatGPT(state, send)
+                      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                      SetupGeminiApp(state, send)
+                    }
+                  }
                   SetupStep.TryIt -> SetupTry(state, send)
                 }
                 if (shown.step != SetupStep.Welcome) {
-                  val (previous, part) = if (shown.step == SetupStep.Tunnel && shown.part > 0) SetupStep.Tunnel to shown.part - 1
+                  val (previous, part) = if (shown.step == SetupStep.Tunnel && progress.client.includesChatGpt && shown.part > 0) SetupStep.Tunnel to shown.part - 1
                     else SetupStep.entries[shown.step.ordinal - 1] to 0
                   Btn("Back", { send(GuiIntent.SetupNavigate(previous, part)) },
                     enabled = !state.setupBusy && state.setupLock(previous) == null, icon = Res.drawable.arrow_back)
@@ -96,7 +114,15 @@ internal fun SetupPane(state: GuiState, send: (GuiIntent) -> Unit, chooser: Fold
       } else Row(Modifier.fillMaxSize()) {
         Column(Modifier.width(232.dp).fillMaxHeight().background(colours.surfaceContainerLow).hairlineEnd(colours.outlineVariant)
           .padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-          Text("Connect to ChatGPT", style = MaterialTheme.typography.labelLarge, color = colours.onSurfaceVariant)
+          Text(
+            when (progress.client) {
+              SetupClient.ChatGpt -> "Connect to ChatGPT"
+              SetupClient.Gemini -> "Connect to Gemini"
+              SetupClient.Both -> "Connect ChatGPT & Gemini"
+            },
+            style = MaterialTheme.typography.labelLarge,
+            color = colours.onSurfaceVariant,
+          )
           StepRail(progress, state::setupLock, !state.setupBusy, navigate)
           Spacer(Modifier.weight(1f))
           Text("You can leave and continue later. Completed setup steps stay here.", style = MaterialTheme.typography.bodySmall, color = colours.onSurfaceVariant)
@@ -141,15 +167,35 @@ internal fun SetupCopy(label: String, value: String) {
 
 @Composable
 private fun SetupWelcome(state: GuiState, send: (GuiIntent) -> Unit) {
-  SetupTitle("Your local work, in ChatGPT", "Choose what ChatGPT can use on this machine. We’ll help you set up the connection and try your first request.")
-  ConnectionDiagram()
+  val client = state.setup!!.client
+  SetupTitle(
+    when (client) {
+      SetupClient.ChatGpt -> "Your local work, in ChatGPT"
+      SetupClient.Gemini -> "Your local work, in Gemini"
+      SetupClient.Both -> "Your local work, in ChatGPT & Gemini"
+    },
+    "Choose which client to connect on this machine. We’ll help you set up the connection and try your first request.",
+  )
+  SingleChoiceSegmentedButtonRow {
+    SetupClient.entries.forEachIndexed { index, option ->
+      SegmentedButton(
+        selected = client == option,
+        onClick = { send(GuiIntent.SetupSelectClient(option)) },
+        enabled = !state.setupBusy,
+        shape = SegmentedButtonDefaults.itemShape(index, SetupClient.entries.size),
+      ) { Text(option.label) }
+    }
+  }
+  ConnectionDiagram(client)
   Section("Before you start")
   when (val checks = state.setupChecks) {
     null -> Requirement("Checking local requirements…", null)
-    else -> if (checks.isEmpty()) Requirement("Proxenos and the tunnel client are installed.", Tone.Ok)
-      else checks.forEach { Requirement(it, Tone.Warn) }
+    else -> if (checks.isEmpty()) Requirement(
+      if (client == SetupClient.Gemini) "Proxenos is installed." else "Proxenos and the tunnel client are installed.",
+      Tone.Ok,
+    ) else checks.forEach { Requirement(it, Tone.Warn) }
   }
-  if (state.setupTunnelMissing) {
+  if (client.includesChatGpt && state.setupTunnelMissing) {
     Text("Install the pinned release after verifying its SHA-256 checksum. This needs no root access and does not start the Runtime.")
     Btn(if (state.setupBusy) "Installing tunnel-client…" else "Install tunnel-client",
       { send(GuiIntent.InstallTunnelClient) }, enabled = !state.setupBusy, primary = true)
@@ -158,11 +204,76 @@ private fun SetupWelcome(state: GuiState, send: (GuiIntent) -> Unit) {
     Text(state.setupInstallOutput.trimEnd(), style = MaterialTheme.typography.bodySmall)
   }
   Btn("Check local requirements", { send(GuiIntent.CheckSetup) }, enabled = !state.setupBusy)
-  Text("You’ll need access to OpenAI Platform tunnel settings and custom MCP plugins in your ChatGPT workspace. Your workspace may require an administrator to enable this.")
-  SetupNote("Let ChatGPT inspect a Workspace before deciding whether it may change files or run programs.", title = "Start with Read")
+  if (client.includesChatGpt) {
+    Text("You’ll need access to OpenAI Platform tunnel settings and custom MCP plugins in your ChatGPT workspace. Your workspace may require an administrator to enable this.")
+  }
+  if (client.includesGemini) {
+    Text("Gemini requires an eligible personal Google account with custom MCP apps enabled and a local HTTPS gateway configured in config.toml (see docs/GEMINI_GATEWAY.md).")
+  }
+  SetupNote(
+    "Let ${if (client == SetupClient.Gemini) "Gemini" else "ChatGPT"} inspect a Workspace before deciding whether it may change files or run programs.",
+    title = "Start with Read",
+  )
   FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    Btn("Use an existing tunnel", { send(GuiIntent.SetupNavigate(SetupStep.Tunnel, 1)) })
-    Btn("Set up a new tunnel", { send(GuiIntent.SetupNavigate(SetupStep.Tunnel)) }, primary = true)
+    if (client.includesChatGpt) {
+      Btn("Use an existing tunnel", { send(GuiIntent.SetupNavigate(SetupStep.Tunnel, 1)) })
+      Btn("Set up a new tunnel", { send(GuiIntent.SetupNavigate(SetupStep.Tunnel)) }, primary = true)
+    } else {
+      Btn("Configure Gemini gateway", { send(GuiIntent.SetupNavigate(SetupStep.Tunnel)) }, primary = true)
+    }
+  }
+}
+
+@Composable
+private fun SetupGeminiGateway(state: GuiState, send: (GuiIntent) -> Unit, embedded: Boolean = false) {
+  val gemini = state.snapshot?.gemini
+  if (!embedded) {
+    SetupTitle(
+      "Connect your Gemini HTTPS gateway",
+      "Proxenos listens on a dedicated local Unix socket with SO_PEERCRED UID checks. Configure your local HTTPS gateway, then enable Gemini below.",
+    )
+  } else {
+    Section("Gemini HTTPS gateway")
+  }
+  if (state.snapshot == null) {
+    Text("Start the Runtime after adding gemini_socket and gemini_gateway_uid to config.toml (see docs/GEMINI_GATEWAY.md).")
+    Btn("Start Runtime", { send(GuiIntent.StartRuntime) }, enabled = state.canStart, primary = !embedded)
+    return
+  }
+  if (gemini == null || !gemini.configured) {
+    SetupNote(
+      "Add gemini_socket and gemini_gateway_uid to config.toml, provision the 2710 socket directory, and restart the Runtime (see docs/GEMINI_GATEWAY.md).",
+      Tone.Warn,
+      title = "Gemini socket not configured",
+    )
+    return
+  }
+  ValueCard(listOf(
+    "Listener" to Wording.geminiListener(gemini.listener),
+    "Socket" to (gemini.socketPath ?: "—"),
+    "Binding header" to "X-Proxenos-Binding",
+    "Owner binding ID" to (gemini.bindingId ?: "Generated when you enable Gemini"),
+  ))
+  gemini.bindingId?.let { binding ->
+    SetupCopy("Copy owner binding ID", binding)
+  }
+  (gemini.listener as? GeminiListenerState.Failed)?.let { failed ->
+    SetupNote(failed.reason, Tone.Bad, title = "Gemini listener failed")
+  }
+  if (gemini.revocationPending) {
+    SetupNote(Wording.GEMINI_UNLINKED, Tone.Warn, title = "External revocation pending")
+    Btn("Confirm external revocation", { send(GuiIntent.ConfirmGeminiRevocation) }, enabled = state.canConfirmGeminiRevocation)
+  } else if (!gemini.enabled) {
+    Btn("Enable Gemini…", { send(GuiIntent.AskEnableGemini) }, enabled = state.canEnableGemini, primary = !embedded)
+  } else if (gemini.listener is GeminiListenerState.Listening) {
+    SetupNote(
+      "The local Gemini Unix socket is bound and listening. Configure your HTTPS gateway to inject X-Proxenos-Binding with the binding ID above.",
+      Tone.Ok,
+      title = "Gemini · Listening",
+    )
+    if (!embedded) {
+      Btn("Choose a Workspace", { send(GuiIntent.SetupNavigate(SetupStep.Workspace)) }, primary = true)
+    }
   }
 }
 
@@ -308,8 +419,16 @@ private fun SetupWorkspace(state: GuiState, send: (GuiIntent) -> Unit, chooser: 
   }
   Text("None withholds the Workspace. Write allows file changes. Command runs programs with the full authority of your Linux account, beyond the Root. Change Access Levels later in Workspaces.",
     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-  Btn("Continue to ChatGPT", { send(GuiIntent.SetupNavigate(SetupStep.ChatGPT)) },
-    enabled = selected?.usable == true, primary = true)
+  Btn(
+    when (progress.client) {
+      SetupClient.ChatGpt -> "Continue to ChatGPT"
+      SetupClient.Gemini -> "Continue to Gemini"
+      SetupClient.Both -> "Continue to Apps"
+    },
+    { send(GuiIntent.SetupNavigate(SetupStep.ChatGPT)) },
+    enabled = selected?.usable == true,
+    primary = true,
+  )
 }
 
 @Composable
@@ -336,29 +455,74 @@ private fun SetupChatGPT(state: GuiState, send: (GuiIntent) -> Unit) {
 }
 
 @Composable
+private fun SetupGeminiApp(state: GuiState, send: (GuiIntent) -> Unit) {
+  val gemini = state.snapshot?.gemini
+  SetupTitle(
+    "Add Proxenos to Gemini on the web",
+    "Open gemini.google.com, add your gateway’s HTTPS /mcp URL under Connected Apps, authorize your owner account, and confirm below.",
+  )
+  Text(
+    "1. Configure your HTTPS gateway to authenticate your owner account and inject X-Proxenos-Binding with the binding ID below.\n" +
+      "2. Open Gemini on the web → Connected Apps → Add custom MCP server.\n" +
+      "3. Enter your gateway’s HTTPS /mcp URL and complete OAuth authorization.\n" +
+      "4. Review the discovered tools and confirm below.",
+  )
+  ValueCard(listOf(
+    "Endpoint path" to "/mcp",
+    "Binding header" to "X-Proxenos-Binding",
+    "Owner binding ID" to (gemini?.bindingId ?: "Enable Gemini first"),
+  ))
+  FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    gemini?.bindingId?.let { SetupCopy("Copy binding ID", it) }
+    SetupLink("Open Gemini on the web", GEMINI)
+    SetupLink("Google custom app guide", GEMINI_CUSTOM_APP_GUIDE)
+  }
+  SetupNote("Proxenos cannot inspect your Gemini settings.", title = "“I added the Gemini app” records your word, not a measurement.")
+  Btn("I added the Gemini app", { send(GuiIntent.SetupConfirmGeminiApp) }, enabled = state.snapshot != null && state.inFlight == null, primary = true)
+}
+
+@Composable
 private fun SetupTry(state: GuiState, send: (GuiIntent) -> Unit) {
   val progress = state.setup!!
+  val client = progress.client
+  val clientName = when (client) {
+    SetupClient.ChatGpt -> "ChatGPT"
+    SetupClient.Gemini -> "Gemini"
+    SetupClient.Both -> "ChatGPT or Gemini"
+  }
   val evidence = progress.evidence(state.snapshot)
   if (evidence == null) {
-    SetupTitle("Try your first ChatGPT request", "Use the plugin in a conversation and watch an Operation appear here.")
-    Text("1. Install the Proxenos plugin in ChatGPT if prompted.\n2. Start a conversation, type @, and select Proxenos.\n3. Send this prompt:")
+    SetupTitle("Try your first $clientName request", "Use Proxenos in a conversation and watch an Operation appear here.")
+    Text(
+      when (client) {
+        SetupClient.ChatGpt -> "1. Install the Proxenos plugin in ChatGPT if prompted.\n2. Start a conversation, type @, and select Proxenos.\n3. Send this prompt:"
+        SetupClient.Gemini -> "1. Enable your Proxenos custom app in Gemini Connected Apps.\n2. Start a new Gemini conversation.\n3. Send this prompt:"
+        SetupClient.Both -> "1. Open ChatGPT (select Proxenos via @) or Gemini (with your custom app enabled).\n2. Start a new conversation.\n3. Send this prompt:"
+      },
+    )
     Shaded { SelectionContainer { Text(progress.prompt(state.snapshot), fontFamily = LocalMono.current) } }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
       SetupCopy("Copy prompt", progress.prompt(state.snapshot))
-      SetupLink("Open ChatGPT on the web", CHATGPT)
+      if (client.includesChatGpt) SetupLink("Open ChatGPT on the web", CHATGPT)
+      if (client.includesGemini) SetupLink("Open Gemini on the web", GEMINI)
     }
-    SetupNote("The Operation will also appear in Activity.", title = "Waiting for a successful ChatGPT Root listing",
-      busy = state.snapshot?.runtime?.state == RuntimeState.Connected && progress.selected(state.snapshot) != null)
+    val waitingBusy = progress.selected(state.snapshot) != null && (
+      (client.includesChatGpt && state.snapshot?.runtime?.state == RuntimeState.Connected) ||
+        (client.includesGemini && state.snapshot?.gemini?.listener is GeminiListenerState.Listening)
+      )
+    SetupNote("The Operation will also appear in Activity.", title = "Waiting for a successful $clientName Root listing",
+      busy = waitingBusy)
     if (progress.selected(state.snapshot) == null) Text("Your selected Workspace is unavailable. Return to Workspace and choose one.", color = LocalStatus.current.warn)
-    if (state.snapshot == null) Btn("Review tunnel setup", { send(GuiIntent.SetupNavigate(SetupStep.Tunnel, 2)) })
-    Text("If nothing appears, confirm the plugin is selected, the Tunnel is Connected and the Workspace is at Read or higher. Check ChatGPT for a tool error. A frontend Try does not count.",
+    if (state.snapshot == null) Btn("Review connection setup", { send(GuiIntent.SetupNavigate(SetupStep.Tunnel, 2)) })
+    Text("If nothing appears, confirm the app is enabled, the connection is up and the Workspace is at Read or higher. A frontend Try does not count.",
       style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
   } else {
-    SetupTitle("Your first request arrived", "ChatGPT successfully listed the selected Root through Proxenos.")
-    Appear { SetupNote("${evidence.workspace} · ${evidence.tool} · ${clock.format(evidence.at)} · ok", Tone.Ok, title = "ChatGPT Operation received") }
+    val arrivedFrom = Wording.origin(evidence.origin)
+    SetupTitle("Your first request arrived", "$arrivedFrom successfully listed the selected Root through Proxenos.")
+    Appear { SetupNote("${evidence.workspace} · ${evidence.tool} · ${clock.format(evidence.at)} · ok", Tone.Ok, title = "$arrivedFrom Operation received") }
     Text("This is evidence at that moment, not a promise of ongoing reachability. Proxenos cannot identify which conversation sent it.")
     Btn("View in Activity", { send(GuiIntent.ShowActivity(evidence.id)) })
-    Text("Try asking ChatGPT to summarize files in your Workspace. Review Operations in Activity, and change Access Levels from Workspaces when you want ChatGPT to do more.")
+    Text("Try asking $arrivedFrom to summarize files in your Workspace. Review Operations in Activity, and change Access Levels from Workspaces when you want $arrivedFrom to do more.")
     SetupNote("Closing this window leaves the Runtime running and Access Levels unchanged. After a reboot, open Proxenos to start the Runtime again.")
     Btn("Open Workspaces", { send(GuiIntent.CompleteSetup) }, primary = true)
   }

@@ -28,15 +28,15 @@ data class RuntimeConfig(
    * is looked for last.
    */
   val stateDirectory: Path,
-  /** What the tunnel child dials, and the path the single-instance lock is taken on. */
-  val mcpSocket: Path,
+  /** What the tunnel child dials, and the path the single-instance lock is taken on. Null on Gemini-only installs. */
+  val mcpSocket: Path? = null,
   /** The management seam, reachable only by this Linux user. */
   val controlSocket: Path,
   /** Where the tunnel child binds `/metrics`. Beside the MCP socket unless moved. */
-  val tunnelHealthSocket: Path = mcpSocket.resolveSibling("tunnel-health.sock"),
+  val tunnelHealthSocket: Path? = mcpSocket?.resolveSibling("tunnel-health.sock"),
   /** Where the tunnel child writes its health listener's base URL, so the rendezvous is not guessed. */
-  val tunnelHealthUrlFile: Path = mcpSocket.resolveSibling("tunnel-health.url"),
-  val tunnelExecutable: Path,
+  val tunnelHealthUrlFile: Path? = mcpSocket?.resolveSibling("tunnel-health.url"),
+  val tunnelExecutable: Path? = null,
   /**
    * The tunnel child's long-poll wait and the guardrail after it, passed to it as flags.
    * The Runtime launches the child with these, so it knows the poll cycle rather than guessing
@@ -51,7 +51,7 @@ data class RuntimeConfig(
   val tunnelStalenessMargin: Duration = Tunnel.STALENESS_MARGIN,
   /** How often the tunnel child's `/metrics` is read. */
   val tunnelReadInterval: Duration = Tunnel.READ_INTERVAL,
-  /** How long a `run_command` is given before it is Promoted. */
+  /** How long a `run_command` is given before it is Promoted (ChatGPT / Frontend). */
   val commandBudget: Duration = Operation.COMMAND_BUDGET,
   /** TERM, this long, then SIGKILL. */
   val killGrace: Duration = Operation.KILL_GRACE,
@@ -63,15 +63,49 @@ data class RuntimeConfig(
   val deliveryKeyQuota: Int = Deliveries.KEY_CAP,
   /** By age, not count; an unresolved entry outlives it until settled. */
   val activityRetention: Duration = Activity.DEFAULT_RETENTION,
+  /** Dedicated Unix socket for the operator-managed Gemini HTTPS gateway. Null when Gemini is not configured. */
+  val geminiSocket: Path? = null,
+  /** Required Linux UID of the gateway peer, verified via SO_PEERCRED before reading HTTP. */
+  val geminiGatewayUid: Int? = null,
+  /** Logical Host header the gateway forwards to the Gemini listener. */
+  val geminiLogicalHost: String = DEFAULT_GEMINI_LOGICAL_HOST,
+  /** Permitted browser Origin header values for the Gemini listener (absent Origin is always allowed). */
+  val geminiAllowedOrigins: List<String> = emptyList(),
+  /** Promotion budget for Gemini `run_command` Operations, independent of ChatGPT's 45s budget. */
+  val geminiCommandBudget: Duration = Operation.COMMAND_BUDGET,
+  val geminiSearchBudget: Duration = Operation.SEARCH_BUDGET,
+  val geminiGitBudget: Duration = Operation.GIT_BUDGET,
+  /** Separate trusted attachment download hosts for Gemini (never shares OpenAI hosts). */
+  val geminiTrustedHosts: Set<String> = emptySet(),
+  /** Maximum durable Gemini mutation key reservations before failing closed (ADR 0004). */
+  val geminiReservationQuota: Int = GeminiReservations.DEFAULT_QUOTA,
+  /** Maximum streamed HTTP request body size accepted on the Gemini listener. */
+  val geminiMaxBodyBytes: Long = DEFAULT_GEMINI_MAX_BODY_BYTES,
 ) {
+  val openaiConfigured: Boolean get() = mcpSocket != null && tunnelExecutable != null
+  val geminiConfigured: Boolean get() = geminiSocket != null && geminiGatewayUid != null
+
   val registryFile: Path get() = registryFileIn(stateDirectory)
   val activityFile: Path get() = stateDirectory.resolve("activity")
   /** Present exactly when the user last Disconnected: the connect-*intent*, persisted. */
   val disconnectedFile: Path get() = stateDirectory.resolve("disconnected")
-  /** The catalog fingerprint the user last acknowledged their connector was built against. */
+  /** The catalog fingerprint the user last acknowledged their ChatGPT connector was built against. */
   val connectorFile: Path get() = stateDirectory.resolve("connector")
+  /** Present when the user explicitly enabled Gemini locally. Absent by default on new installs and upgrades. */
+  val geminiEnabledFile: Path get() = stateDirectory.resolve("gemini-enabled")
+  /** Persisted nonsecret local binding ID and link timestamp for the active Gemini link. */
+  val geminiBindingFile: Path get() = stateDirectory.resolve("gemini-binding")
+  /** Present after local Unlink until external OAuth revocation is confirmed. */
+  val geminiRevocationPendingFile: Path get() = stateDirectory.resolve("gemini-revocation-pending")
+  /** The rendered Gemini catalog fingerprint the user last acknowledged, independent of ChatGPT's connector file. */
+  val geminiCatalogFile: Path get() = stateDirectory.resolve("gemini-catalog")
+  /** Durable keyed digests of reserved Gemini mutation keys (ADR 0004). */
+  val geminiReservationsFile: Path get() = stateDirectory.resolve("gemini-reservations")
 
   companion object {
+    const val DEFAULT_GEMINI_LOGICAL_HOST: String = "proxenos-gemini.internal"
+    const val DEFAULT_GEMINI_MAX_BODY_BYTES: Long = 4L * 1024 * 1024
+
     /** For `runtime register`, which has a state directory and no reason to build the rest. */
     fun registryFileIn(stateDirectory: Path): Path = stateDirectory.resolve("registry.properties")
   }

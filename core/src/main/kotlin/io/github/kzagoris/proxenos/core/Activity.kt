@@ -90,7 +90,13 @@ class Activity(
    * call gave, resolved or not: a model repeatedly naming a Workspace you withheld is exactly
    * what the unattended account exists to show.
    */
-  fun open(origin: Origin, workspace: String?, tool: String, arguments: String): ActivityEntryId {
+  fun open(
+    origin: Origin,
+    workspace: String?,
+    tool: String,
+    arguments: String,
+    ownerBinding: String? = null,
+  ): ActivityEntryId {
     val id = ActivityEntryId(UUID.randomUUID().toString())
     append(
       Record(
@@ -100,6 +106,7 @@ class Activity(
           put(AT, Instant.now().toString())
           put(START, start.value)
           put(ORIGIN, origin.name)
+          ownerBinding?.let { put(BINDING, it) }
           workspace?.let { put(WORKSPACE, it) }
           put(TOOL, tool)
           put(ARGUMENTS, arguments)
@@ -130,10 +137,13 @@ class Activity(
   }
 
   /**
-   * A running command was handed to the Runtime past its call. Told to a frontend and not
-   * written: what the account says of it is its outcome, once it has one.
+   * A running command was handed to the Runtime past its call. Persisted as a durable fact before
+   * issuing a Handle so restart recovery can verify that the entry was genuinely promoted.
    */
-  fun promoted(id: ActivityEntryId) = feed.publish(RuntimeEvent.Change.OperationPromoted(id))
+  fun promoted(id: ActivityEntryId) {
+    appendFact(PROMOTED, id)
+    feed.publish(RuntimeEvent.Change.OperationPromoted(id))
+  }
 
   /** The one kill has reached [phase] on a running command. Told, not written, like [promoted]. */
   fun stopping(id: ActivityEntryId, phase: StopPhase) = feed.publish(RuntimeEvent.Change.OperationStopping(id, phase))
@@ -166,6 +176,14 @@ class Activity(
    * every id that was never opened, and every entry retention has since dropped.
    */
   fun entry(id: ActivityEntryId): ActivityEntry? = entries().find { it.id == id }
+
+  /** Internal ownership metadata for Handle verification across restarts. */
+  internal data class EntryOwnership(val entry: ActivityEntry, val ownerBinding: String?, val promoted: Boolean)
+
+  internal fun entryWithOwnership(id: ActivityEntryId): EntryOwnership? = synchronized(lock) {
+    val folding = kept(read().mapNotNull { it.record })[id.value] ?: return null
+    EntryOwnership(folding.build(start), folding.ownerBinding, folding.wasPromoted)
+  }
 
   /** What the gutter's `!` counts: unresolved outcomes nobody has settled. */
   fun unresolvedCount(): Int = entries().count { it.needsAttention }
@@ -278,18 +296,25 @@ class Activity(
    * that is repaired, it is where it is ignored.
    */
   private fun MutableMap<String, Folding>.absorb(id: String, record: Record): Folding? =
-    if (record.kind == OPEN) Folding(record).also { this[id] = it } else this[id]?.also { it.absorb(record) }
+    if (record.kind == OPEN) {
+      // Guard unknown Origins when folding Activity: never classify them as local (Frontend)
+      // and never crash on newer records. Their raw lines survive prune untouched.
+      val parsedOrigin = record.fields[ORIGIN]?.let { raw -> Origin.entries.find { it.name == raw } }
+      if (parsedOrigin == null) null else Folding(record, parsedOrigin).also { this[id] = it }
+    } else this[id]?.also { it.absorb(record) }
 
   /** One entry's records, collapsed as they are read. Nothing here is written back. */
-  private class Folding(open: Record) {
+  private class Folding(open: Record, private val origin: Origin) {
     private val id = ActivityEntryId(open.fields.getValue(ID))
     private val at = Instant.parse(open.fields.getValue(AT))
     private val runtimeStart = RuntimeStartId(open.fields.getValue(START))
-    private val origin = Origin.valueOf(open.fields.getValue(ORIGIN))
+    val ownerBinding: String? = open.fields[BINDING]?.takeIf { it.isNotEmpty() }
     private val workspace = open.fields[WORKSPACE]
     private val tool = open.fields.getValue(TOOL)
     private val arguments = open.fields[ARGUMENTS].orEmpty()
 
+    var wasPromoted: Boolean = false
+      private set
     private var completedAt: Instant? = null
     private var completed: ActivityOutcome? = null
     private var astray: String? = null
@@ -300,6 +325,7 @@ class Activity(
     fun absorb(record: Record) {
       val at = record.fields[AT]?.let(Instant::parse)
       when (record.kind) {
+        PROMOTED -> wasPromoted = true
         COMPLETE -> {
           supersede()
           completedAt = at
@@ -380,8 +406,11 @@ class Activity(
     val fields = parts.drop(1).mapNotNull { field ->
       val separator = field.indexOf('=')
       if (separator < 0) null else field.take(separator) to unescape(field.substring(separator + 1))
-    }
-    return Record(kind, fields.toMap())
+    }.toMap()
+    // Treat an OPEN with an unknown Origin as an unread line so prune preserves it verbatim
+    // rather than dropping it or misclassifying it as local.
+    if (kind == OPEN && fields[ORIGIN]?.let { raw -> Origin.entries.any { it.name == raw } } != true) return null
+    return Record(kind, fields)
   }
 
   private fun escape(value: String): String = buildString(value.length) {
@@ -421,17 +450,19 @@ class Activity(
     private val PRUNE_INTERVAL: Duration = 1.hours
 
     private const val OPEN = "open"
+    private const val PROMOTED = "promotion"
     private const val COMPLETE = "complete"
     private const val UNDELIVERED = "undelivered"
     private const val UNCLAIMED = "unclaimed"
     private const val DELIVERY = "delivery"
     private const val ACK = "ack"
-    private val KINDS = setOf(OPEN, COMPLETE, UNDELIVERED, UNCLAIMED, DELIVERY, ACK)
+    private val KINDS = setOf(OPEN, PROMOTED, COMPLETE, UNDELIVERED, UNCLAIMED, DELIVERY, ACK)
 
     private const val ID = "id"
     private const val AT = "at"
     private const val START = "start"
     private const val ORIGIN = "origin"
+    private const val BINDING = "binding"
     private const val WORKSPACE = "workspace"
     private const val TOOL = "tool"
     private const val ARGUMENTS = "args"

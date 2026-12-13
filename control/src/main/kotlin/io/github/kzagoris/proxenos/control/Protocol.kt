@@ -78,7 +78,9 @@ internal fun <R> resultSerializer(act: ManagementAct<R>): KSerializer<R> = when 
   is ManagementAct.Register, is ManagementAct.Rename, is ManagementAct.SetLevel, is ManagementAct.Reconfirm ->
     Workspace.serializer()
   is ManagementAct.Forget, is ManagementAct.Acknowledge, ManagementAct.AcknowledgeConnector,
-  ManagementAct.Disconnect, ManagementAct.Connect, ManagementAct.Stop, is ManagementAct.StopOperation -> Unit.serializer()
+  ManagementAct.Disconnect, ManagementAct.Connect, ManagementAct.Stop, is ManagementAct.StopOperation,
+  ManagementAct.EnableGemini, ManagementAct.DisableGemini, ManagementAct.UnlinkGemini,
+  ManagementAct.ConfirmGeminiRevocation, ManagementAct.AcknowledgeGeminiCatalog -> Unit.serializer()
   is ManagementAct.TryOperation<*> -> Outcome.serializer(valueSerializer(act.op))
   is ManagementAct.ReadOutput -> RunningCommand.serializer().nullable
 } as KSerializer<R>

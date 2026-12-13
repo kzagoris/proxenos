@@ -1,9 +1,14 @@
-# Connect ChatGPT
+# Connect ChatGPT and/or Gemini Chat
 
-**Done when** `bin/tui await-listing <workspace>` exits 0: ChatGPT itself listed that
-Workspace's Root, successfully, after the wait began. Nothing short of that proves the whole
-path works: not a Connected tunnel, not the user saying the plugin exists, not a frontend's Try.
-Below, `bin/` means `~/.local/opt/proxenos/bin/`.
+First ask the user which client(s) they want to connect: **ChatGPT**, **Gemini**, or **both**.
+In the desktop app (`bin/gui`), Step 1 of the guided setup wizard lets them pick **ChatGPT**,
+**Gemini**, or **Both**.
+
+**Done when** `bin/tui await-listing <workspace>` (for ChatGPT) and/or
+`bin/tui await-listing <workspace> --origin gemini` (for Gemini) exits 0: the chosen client itself
+listed that Workspace's Root, successfully, after the wait began. Nothing short of that proves the
+whole path works: not a Connected tunnel, not a Listening Gemini socket, not the user saying the
+app exists, not a frontend's Try. Below, `bin/` means `~/.local/opt/proxenos/bin/`.
 
 The user needs:
 - a ChatGPT account whose workspace allows developer mode and custom MCP servers;
@@ -91,3 +96,25 @@ says what happened:
 
 When it exits 0, tell the user what now works: ChatGPT can read in that Workspace. Raising it to
 Write or Command is their choice, made in a frontend ([operate.md](operate.md#access-levels)).
+
+## Connecting Gemini Chat
+
+For Gemini (either standalone without OpenAI credentials, or alongside ChatGPT):
+
+1. **Provision the gateway and configure `config.toml`** per `docs/GEMINI_GATEWAY.md` (`gemini_socket`,
+   `gemini_gateway_uid`, `2710` socket directory, and an operator-managed HTTPS gateway validating
+   OAuth and injecting `X-Proxenos-Binding`).
+2. **Start the Runtime** (`bin/tui start`) and verify `gemini.configured: true` in `bin/tui status --json`.
+3. **Enable Gemini** (user hand-off — shows complete Workspace exposure, History retention, and Command authority):
+   - In the GUI: Connection → Gemini → **Enable Gemini…** (or Step 2 of the guided setup wizard).
+   - In a terminal: `bin/tui gemini enable` to review exposure, then `bin/tui gemini enable --confirm`.
+4. **Configure the gateway** with the generated `bindingId` from `bin/tui status --json`, add the
+   gateway's HTTPS `/mcp` URL in Gemini web under Connected Apps, authorize the owner account, and
+   acknowledge the Gemini catalog (`bin/tui gemini ack-catalog` or GUI **I updated Gemini tools**).
+5. **Verify the first request**:
+
+```sh
+bin/tui await-listing short-name --origin gemini --timeout 300
+```
+
+Exit status 0 confirms Gemini listed the Root of that Workspace.

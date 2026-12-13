@@ -84,6 +84,7 @@ fun Shell(state: GuiState, send: (GuiIntent) -> Unit, chooser: FolderChooser? = 
     }
   }
   if (state.stopConfirmation) StopDialog(send)
+  if (state.geminiEnableConfirmation) EnableGeminiDialog(state, send)
   if (state.adding) AddDialog(state, send, chooser)
   if (state.commandConfirmation != null) CommandDialog(state, send)
   if (state.registration == Registration.Rename) RenameDialog(state, send)
@@ -298,6 +299,21 @@ private fun StopDialog(send: (GuiIntent) -> Unit) {
     dismissButton = { Btn("Cancel", { send(GuiIntent.CancelStop) }, Modifier.focusRequester(cancel)) },
     confirmButton = { Btn("Stop Runtime", { send(GuiIntent.ConfirmStop) }) },
     modifier = Modifier.escape { send(GuiIntent.CancelStop) },
+  )
+  LaunchedEffect(Unit) { cancel.requestFocus() }
+}
+
+@Composable
+private fun EnableGeminiDialog(state: GuiState, send: (GuiIntent) -> Unit) {
+  val cancel = remember { FocusRequester() }
+  val words = Wording.enableGeminiExposure(state.snapshot?.workspaces.orEmpty())
+  AlertDialog(
+    onDismissRequest = { send(GuiIntent.CancelEnableGemini) },
+    title = { Text(words.first()) },
+    text = { Text(words.drop(1).joinToString("\n\n")) },
+    dismissButton = { Btn("Cancel", { send(GuiIntent.CancelEnableGemini) }, Modifier.focusRequester(cancel)) },
+    confirmButton = { Btn("Enable Gemini", { send(GuiIntent.ConfirmEnableGemini) }) },
+    modifier = Modifier.confirmation { send(GuiIntent.CancelEnableGemini) },
   )
   LaunchedEffect(Unit) { cancel.requestFocus() }
 }

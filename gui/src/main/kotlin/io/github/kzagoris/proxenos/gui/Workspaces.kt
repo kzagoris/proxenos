@@ -152,6 +152,11 @@ private fun WorkspaceDetail(state: GuiState, send: (GuiIntent) -> Unit, modifier
             }
           }
         }
+        Text(
+          Wording.affectedClients(state.snapshot?.openaiConfigured == true, state.snapshot?.gemini?.enabled == true),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Text(Wording.NONE_EXPLANATION, style = MaterialTheme.typography.bodySmall)
         Wording.commandAuthority(workspace).forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
       }

@@ -49,8 +49,24 @@ internal fun decode(spec: OperationSpec, arguments: JsonObject?): ToolCall = try
     )
     "export_file" -> Operation.ExportFile(read.workspace(), read.requiredText("path"), read.flag("vision"))
     "import_attachment" -> read.objectValue("file").let { file ->
-      Operation.ImportAttachment(read.workspace(), read.requiredText("path"), AttachmentReference(
-        file.requiredText("download_url"), file.requiredText("file_id"), file.text("mime_type"), file.text("file_name")), read.key())
+      val inline = file.text("inline_base64") ?: file.text("data")
+      val reference = if (inline != null) {
+        AttachmentReference(
+          downloadUrl = file.text("download_url").orEmpty(),
+          fileId = file.text("file_id").orEmpty(),
+          mimeType = file.text("mime_type"),
+          fileName = file.text("file_name"),
+          inlineBase64 = inline,
+        )
+      } else {
+        AttachmentReference(
+          file.requiredText("download_url"),
+          file.requiredText("file_id"),
+          file.text("mime_type"),
+          file.text("file_name"),
+        )
+      }
+      Operation.ImportAttachment(read.workspace(), read.requiredText("path"), reference, read.key())
     }
     "read_files" -> Operation.ReadFiles(read.workspace(), read.objects("files", required = true)!!.map { item ->
       FileRead(item.requiredText("path"), item.number("offset"), item.number("limit"), item.number("byte_offset") ?: 0)

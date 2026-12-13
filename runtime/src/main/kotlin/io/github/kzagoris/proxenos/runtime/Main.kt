@@ -4,24 +4,31 @@ import io.github.kzagoris.proxenos.control.ControlServer
 import io.github.kzagoris.proxenos.control.ControlSocket
 import io.github.kzagoris.proxenos.core.Activity
 import io.github.kzagoris.proxenos.core.ConnectorAcknowledgement
+import io.github.kzagoris.proxenos.core.GeminiController
+import io.github.kzagoris.proxenos.core.GeminiListenerControl
 import io.github.kzagoris.proxenos.core.RuntimeFeed
 import io.github.kzagoris.proxenos.core.RuntimeManagement
+import io.github.kzagoris.proxenos.core.Tunnel
 import io.github.kzagoris.proxenos.core.WorkspaceOperationsPipeline
 import io.github.kzagoris.proxenos.core.WorkspaceRegistry
-import io.github.kzagoris.proxenos.core.Tunnel
 import io.github.kzagoris.proxenos.core.catalogFingerprint
 import io.github.kzagoris.proxenos.coreapi.Origin
+import io.github.kzagoris.proxenos.mcp.GeminiTransportGuard
+import io.github.kzagoris.proxenos.mcp.McpClientProfile
 import io.github.kzagoris.proxenos.mcp.McpEndpoint
+import io.github.kzagoris.proxenos.mcp.renderedCatalogFingerprint
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.CountDownLatch
 import kotlin.system.exitProcess
 import kotlinx.coroutines.runBlocking
 
 /**
  * The composition root: the one place that sees every artifact. It sources the
- * configuration, takes the single-instance lock, builds the core, hands the ChatGPT-stamped view
- * of it to the MCP endpoint, and starts the tunnel child that dials back in.
+ * configuration, takes the single-instance locks, builds the core, hands the ChatGPT-stamped and
+ * Gemini-stamped views of it to their respective MCP endpoints, and starts the tunnel child when
+ * OpenAI is configured.
  *
  * Nothing here reads standard input. A frontend starts the Runtime with no terminal attached,
  * so every reason not to start is said once on standard error and the process exits.
@@ -55,53 +62,103 @@ private const val USAGE_ERROR = 64
 private const val REFUSED = 78
 
 private fun start(environment: Map<String, String>) {
-  val (config, logicalHost, credentials) = sourceConfiguration(environment)
+  val (config, logicalHost, credentials, geminiLogicalHost) = sourceConfiguration(environment)
   privateDirectory(config.stateDirectory)
-  privateDirectory(config.mcpSocket.parent)
+  config.mcpSocket?.parent?.let(::privateDirectory)
   privateDirectory(config.controlSocket.parent)
-  val instance = listOf(InstanceLock.forStateDirectory(config.stateDirectory), InstanceLock.forSocket(config.mcpSocket))
+  config.geminiSocket?.parent?.let { parent ->
+    if (!Files.isDirectory(parent)) Files.createDirectories(parent)
+  }
+
+  val instance = buildList {
+    add(InstanceLock.forStateDirectory(config.stateDirectory))
+    config.mcpSocket?.let { add(InstanceLock.forSocket(it)) }
+    config.geminiSocket?.let { add(InstanceLock.forSocket(it)) }
+  }
 
   // One feed, so a frontend's snapshot and its changes come from every part of the core at once.
   val feed = RuntimeFeed()
   val registry = WorkspaceRegistry(config.registryFile, feed)
   val activity = Activity(config.activityFile, config.activityRetention, feed)
   val pipeline = WorkspaceOperationsPipeline(registry, activity, config)
-  // Read before the control socket opens, so no frontend attaches to a judgement not yet made.
-  val connector = ConnectorAcknowledgement(config.connectorFile, feed, catalogFingerprint(pipeline.catalog))
-  // The two surfaces, each with its own Origin stamped here and nowhere else. ChatGPT gets
-  // the operations and nothing more; the management acts are on the control socket alone, so
-  // raising an Access Level is not on any path a conversation has.
-  val endpoint = McpEndpoint(pipeline.operationsFor(Origin.ChatGpt), config.mcpSocket, logicalHost)
-  val tunnel = Tunnel(config, logicalHost.url, credentials, ::say)
-  // Stop from a frontend has already ended the work and the link; exiting runs the hook below,
-  // which finds nothing left to stop and releases the sockets and locks. On its own thread,
-  // because exitProcess waits for that hook and the hook stops the server this act arrived on.
-  val management = RuntimeManagement(registry, activity, tunnel, pipeline, connector, feed) {
+
+  val connector = if (config.openaiConfigured) {
+    ConnectorAcknowledgement(config.connectorFile, feed, catalogFingerprint(pipeline.catalog))
+  } else null
+  val endpoint = if (config.openaiConfigured) {
+    McpEndpoint(pipeline.operationsFor(Origin.ChatGpt), config.mcpSocket!!, logicalHost, McpClientProfile.ChatGpt)
+  } else null
+  val tunnel = if (config.openaiConfigured && credentials != null) {
+    Tunnel(config, logicalHost.url, credentials, ::say)
+  } else null
+
+  val geminiCatalogFingerprint = renderedCatalogFingerprint(pipeline.catalog, McpClientProfile.Gemini)
+  val geminiInternalSocket = config.controlSocket.resolveSibling("gemini-internal.sock")
+  var geminiEndpoint: McpEndpoint? = null
+  lateinit var gemini: GeminiController
+  val geminiListener = object : GeminiListenerControl {
+    override fun start(bindingId: String) {
+      if (!config.geminiConfigured) return
+      geminiEndpoint?.stop()
+      val operations = pipeline.operationsFor(
+        Origin.Gemini,
+        bindingId = { gemini.currentBindingId },
+        admissionOpen = { gemini.admissionOpen },
+      )
+      val guard = GeminiTransportGuard(
+        expectedGatewayUid = config.geminiGatewayUid!!,
+        expectedBindingId = { gemini.currentBindingId },
+        allowedOrigins = config.geminiAllowedOrigins.toSet(),
+        maxBodyBytes = config.geminiMaxBodyBytes,
+        internalSocket = geminiInternalSocket,
+      )
+      val created = McpEndpoint(operations, config.geminiSocket!!, geminiLogicalHost, McpClientProfile.Gemini, guard)
+      created.start()
+      geminiEndpoint = created
+      say("serving Gemini MCP on ${config.geminiSocket} as ${geminiLogicalHost.url}; catalog fingerprint $geminiCatalogFingerprint.")
+    }
+
+    override fun stop() {
+      geminiEndpoint?.stop()
+      geminiEndpoint = null
+    }
+  }
+  gemini = GeminiController(config, feed, geminiCatalogFingerprint, geminiListener)
+
+  val shutdownSignal = CountDownLatch(1)
+  val management = RuntimeManagement(registry, activity, tunnel, pipeline, connector, feed, gemini) {
+    shutdownSignal.countDown()
     Thread({ exitProcess(0) }, "runtime-exit").start()
   }
   val control = ControlServer(management, config.controlSocket)
 
-  // Stop: the tunnel and every running Operation at once, so the whole costs one grace period
-  // rather than two — the pipeline refuses new calls before it reaps, so nothing arriving
-  // through a tunnel still dying can start. What was running is left Uncertain rather than
-  // Lost. Then the socket, and last the locks.
+  // Stop: the tunnel, Gemini listener, and every running Operation at once, so the whole costs
+  // one grace period rather than two — the pipeline refuses new calls before it reaps.
   Runtime.getRuntime().addShutdownHook(
     Thread({
       say("stopping.")
-      val tunnelStopped = Thread(tunnel::stop, "tunnel-stop").apply { start() }
+      gemini.stop()
+      val tunnelStopped = tunnel?.let { t -> Thread(t::stop, "tunnel-stop").apply { start() } }
       runBlocking { pipeline.stop() }
-      tunnelStopped.join()
+      tunnelStopped?.join()
       control.stop()
-      endpoint.stop()
+      endpoint?.stop()
       instance.forEach(InstanceLock::close)
+      shutdownSignal.countDown()
     }, "runtime-stop"),
   )
 
-  endpoint.start()
+  endpoint?.start()
   control.start()
-  say("serving MCP on ${config.mcpSocket} as ${logicalHost.url}; catalog fingerprint ${connector.fingerprint}.")
-  tunnel.start()
-  tunnel.join()
+  if (endpoint != null && connector != null) {
+    say("serving MCP on ${config.mcpSocket} as ${logicalHost.url}; catalog fingerprint ${connector.fingerprint}.")
+  }
+  tunnel?.start()
+  gemini.startIfEnabled()
+  if (tunnel == null) {
+    say("running in Gemini-only mode (OpenAI tunnel not configured).")
+  }
+  shutdownSignal.await()
 }
 
 /** Created owner-only, because the sockets in it are this Linux user's alone. */

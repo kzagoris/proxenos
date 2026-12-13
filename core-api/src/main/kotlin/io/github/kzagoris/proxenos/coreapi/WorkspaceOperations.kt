@@ -445,13 +445,15 @@ sealed interface Operation<R> {
   }
 }
 
-/** A host-supplied reference, never a local or sandbox path. URLs stay out of diagnostics. */
+/** A host-supplied reference, never a local or sandbox path. URLs and inline bytes stay out of diagnostics. */
 @Serializable
 data class AttachmentReference(
-  val downloadUrl: String,
-  val fileId: String,
+  val downloadUrl: String = "",
+  val fileId: String = "",
   val mimeType: String? = null,
   val fileName: String? = null,
+  /** Optional inline Base64 payload when a host supplies file bytes directly instead of a signed URL. */
+  val inlineBase64: String? = null,
 ) {
   override fun toString(): String = "AttachmentReference([redacted])"
 }
@@ -901,6 +903,22 @@ sealed interface Failure {
    */
   @Serializable
   data class KeyExpired(val key: String) : Failure
+
+  /**
+   * A Gemini mutation key was durably reserved before a Runtime restart (ADR 0004).
+   * Refused without reconstructing success so the caller inspects Activity before acting again.
+   */
+  @Serializable
+  data class KeyReservedAfterRestart(val key: String) : Failure
+
+  /** Durable reservation storage failed or reached capacity; Gemini mutations fail closed. */
+  @Serializable
+  data class ReservationStoreUnavailable(val detail: String) : Failure
+
+  /** The client surface's admission was closed (for example, Gemini was Disabled). */
+  @Serializable
+  data object ListenerDisabled : Failure
+
   @Serializable
   data class IoError(val workspace: String?, val detail: String) : Failure
 }

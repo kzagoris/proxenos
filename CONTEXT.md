@@ -1,6 +1,7 @@
 # Proxenos
 
-Exposes selected local directories to ChatGPT over the OpenAI Secure MCP Tunnel, so a
+Exposes selected local directories to ChatGPT (over the OpenAI Secure MCP Tunnel) and
+optionally to Gemini Chat (over a local operator-managed HTTPS gateway Unix socket), so a
 conversation can read and change work on this machine. Several are exposed at once, and a
 local frontend controls what each one allows.
 
@@ -49,8 +50,9 @@ the user's Linux account, which is wider than the Root.
 _Avoid_: Shell access, execute permission, sandbox
 
 **Runtime**:
-The background host that owns every registered Workspace and answers ChatGPT's calls. It
-outlives the frontends that configure it, so closing one leaves exposure exactly as it was.
+The background host that owns every registered Workspace and answers ChatGPT's and Gemini's
+calls. It outlives the frontends that configure it, so closing one leaves exposure exactly as it
+was.
 _Avoid_: server, daemon, backend, service, agent
 
 **Attached**:
@@ -61,10 +63,11 @@ Connected — that is the tunnel — and says nothing about whether the Runtime 
 _Avoid_: connected, bound, subscribed, attached Runtime (the Runtime is not the one attached)
 
 **Connected**:
-The state in which the Runtime holds its link to the tunnel. It is the strongest claim this
-machine can measure, and it is weaker than "ChatGPT can reach the Runtime": a connector deleted
-in ChatGPT leaves the link up and the Runtime Connected. It says nothing about what any
-Workspace permits either — a Connected Runtime whose Workspaces all sit at None exposes nothing.
+The state in which the Runtime holds its link to the OpenAI tunnel (specific to OpenAI; Gemini
+listener state is reported separately). It is the strongest claim this machine can measure, and
+it is weaker than "ChatGPT can reach the Runtime": a connector deleted in ChatGPT leaves the
+link up and the Runtime Connected. It says nothing about what any Workspace permits either — a
+Connected Runtime whose Workspaces all sit at None exposes nothing.
 _Avoid_: online, live, active, reachable, running (the Runtime runs whether or not it is Connected)
 
 **Connecting**:
@@ -83,9 +86,9 @@ can tell a deleted tunnel from a rejected key.
 _Avoid_: error, down, offline, disconnected, broken (that is a Workspace whose Root moved)
 
 **Disconnect**:
-Ending Connected state deliberately, leaving the Runtime and every registration untouched.
-Calls fail until it is Connected again. It changes no Access Level and stops no work already
-running.
+Ending the OpenAI tunnel's Connected state deliberately, leaving the Runtime, the Gemini
+listener, and every registration untouched. ChatGPT calls fail until it is Connected again. It
+changes no Access Level and stops no work already running.
 _Avoid_: revoke (that is Access Level at None), stop, pause, shut down
 
 **Stop**:
@@ -141,10 +144,10 @@ ends running work itself, and knowing that it did is what makes the difference.
 _Avoid_: unknown, crashed, orphaned, uncertain
 
 **Undelivered**:
-The state of an Operation that completed and whose answer never reached ChatGPT. The
-Runtime knows what happened and only the reply was lost, so it is not Uncertain — but
-ChatGPT saw a failure and does not know the change was made. It settles if a later Delivery
-of the same Operation carries the answer through.
+The state of an Operation that completed and whose answer never reached its caller (ChatGPT or
+Gemini). The Runtime knows what happened and only the reply was lost, so it is not Uncertain —
+but the caller saw a failure and does not know the change was made. It settles if a later
+Delivery of the same Operation carries the answer through.
 _Avoid_: failed, uncertain, lost, dropped
 
 **Acknowledged**:
@@ -184,8 +187,8 @@ reporting mechanism, never a recovery one: nothing is ever replayed from it.
 _Avoid_: activity log, activity record, audit log, history, journal
 
 **Origin**:
-Which surface an Operation arrived from: ChatGPT through the tunnel, or a frontend at the
-management seam. It is fixed per surface rather than chosen per call, carries no
-conversation identity — the Runtime holds none — and never selects a Workspace, which every
-Operation names for itself.
+Which surface an Operation arrived from: ChatGPT through the OpenAI tunnel, Gemini through its
+local gateway socket, or a frontend at the management seam. It is fixed per surface rather than
+chosen per call, carries no conversation identity — the Runtime holds none — and never selects a
+Workspace, which every Operation names for itself.
 _Avoid_: caller, session, client, user, source

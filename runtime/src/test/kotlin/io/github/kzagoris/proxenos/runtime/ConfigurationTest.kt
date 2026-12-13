@@ -32,7 +32,7 @@ class ConfigurationTest {
     val sourced = sourceConfiguration(environment())
     val config = sourced.config
 
-    assertEquals("tunnel_abc", sourced.credentials.tunnelId)
+    assertEquals("tunnel_abc", sourced.credentials!!.tunnelId)
     assertEquals("sk-secret", sourced.credentials.runtimeKey)
     assertEquals(home.resolve(".local/state/proxenos"), config.stateDirectory)
     assertEquals(runtimeDirectory.resolve("proxenos/mcp.sock"), config.mcpSocket)
@@ -87,7 +87,7 @@ class ConfigurationTest {
       assertContains(refused.message!!, "chmod 600")
     }
     credentials(mode = "r--------")
-    assertEquals("sk-secret", sourceConfiguration(environment()).credentials.runtimeKey)
+    assertEquals("sk-secret", sourceConfiguration(environment()).credentials!!.runtimeKey)
   }
 
   @Test
@@ -113,7 +113,7 @@ class ConfigurationTest {
     val sourced = sourceConfiguration(
       environment("CONTROL_PLANE_TUNNEL_ID" to "tunnel_from_shell", "CONTROL_PLANE_API_KEY" to "sk-from-shell"),
     )
-    assertEquals("tunnel_abc", sourced.credentials.tunnelId)
+    assertEquals("tunnel_abc", sourced.credentials!!.tunnelId)
     assertEquals("sk-secret", sourced.credentials.runtimeKey)
   }
 

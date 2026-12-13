@@ -177,7 +177,7 @@ class ShellTest {
     runOnIdle { gui.state = gui.state.observed(Attachment.Absent(Reason.NotAnswering)) }
     onNodeWithText("notes").assertDoesNotExist()
     onNodeWithText("The Runtime is not running").assertExists()
-    onAllNodesWithText("Can't tell").assertCountEquals(2)
+    onAllNodesWithText("Can't tell").assertCountEquals(3)
     onNodeWithText("Connected", substring = false).assertDoesNotExist()
     onNodeWithText("Start Runtime").assertHasClickAction().performClick()
     assertTrue(GuiIntent.StartRuntime in gui.sent)
@@ -211,8 +211,8 @@ class ShellTest {
     onRoot().performKeyInput { pressKey(Key.DirectionDown) }
     assertEquals(Stage.Tunnel, gui.state.stage)
     onRoot().performKeyInput { pressKey(Key.MoveEnd) }
-    assertEquals(Stage.Connector, gui.state.stage)
-    onAllNodes(hasText("Connector") and hasClickAction()).onLast().assertIsFocused()
+    assertEquals(Stage.Gemini, gui.state.stage)
+    onAllNodes(hasText("Gemini") and hasClickAction()).onLast().assertIsFocused()
     onRoot().performKeyInput { pressKey(Key.MoveHome) }
     assertEquals(Stage.Runtime, gui.state.stage)
   }

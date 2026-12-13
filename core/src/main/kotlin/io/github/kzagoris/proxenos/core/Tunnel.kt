@@ -115,7 +115,9 @@ class Tunnel(
   private val acts = Mutex()
 
   private val child = TunnelChild(
-    config.tunnelExecutable, arguments(config, mcpUrl), credentials, config.killGrace, config.tunnelHealthUrlFile,
+    requireNotNull(config.tunnelExecutable) { "OpenAI tunnel executable is not configured" },
+    arguments(config, mcpUrl), credentials, config.killGrace,
+    requireNotNull(config.tunnelHealthUrlFile) { "OpenAI tunnel health URL file is not configured" },
     log, ::heard,
   )
   private val http = HttpClient(CIO)
@@ -298,8 +300,9 @@ class Tunnel(
    * `--health.url-file` once the listener was up: `http+unix://` and the path, base64url.
    */
   private fun healthSocket(): String? {
+    val healthUrlFile = config.tunnelHealthUrlFile ?: return null
     val url = try {
-      Files.readString(config.tunnelHealthUrlFile).trim()
+      Files.readString(healthUrlFile).trim()
     } catch (_: IOException) {
       return null
     }
@@ -329,9 +332,9 @@ class Tunnel(
      */
     internal fun arguments(config: RuntimeConfig, mcpUrl: String): List<String> = listOf(
       "run",
-      "--mcp.server-url", "url=$mcpUrl,unix-socket=${config.mcpSocket}",
-      "--health.unix-socket", config.tunnelHealthSocket.toString(),
-      "--health.url-file", config.tunnelHealthUrlFile.toString(),
+      "--mcp.server-url", "url=$mcpUrl,unix-socket=${requireNotNull(config.mcpSocket) { "OpenAI MCP socket is not configured" }}",
+      "--health.unix-socket", requireNotNull(config.tunnelHealthSocket) { "OpenAI tunnel health socket is not configured" }.toString(),
+      "--health.url-file", requireNotNull(config.tunnelHealthUrlFile) { "OpenAI tunnel health URL file is not configured" }.toString(),
       "--control-plane.poll-timeout", goDuration(config.tunnelPollTimeout),
       "--control-plane.poll-deadline-guardrail", goDuration(config.tunnelPollGuardrail),
       // The words Failed quotes are read from these lines; JSON is the format with a grammar.

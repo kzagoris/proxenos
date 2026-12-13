@@ -18,6 +18,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.unit.dp
+import io.github.kzagoris.proxenos.coreapi.GeminiListenerState
 import io.github.kzagoris.proxenos.coreapi.RuntimeState
 import io.github.kzagoris.proxenos.frontend.Attachment
 import io.github.kzagoris.proxenos.frontend.Reason
@@ -33,6 +34,7 @@ private fun Stage.icon(): DrawableResource = when (this) {
   Stage.Runtime -> Res.drawable.power_settings_new
   Stage.Tunnel -> Res.drawable.link
   Stage.Connector -> Res.drawable.extension
+  Stage.Gemini -> Res.drawable.smart_toy
 }
 
 /** What the Runtime stage says beyond its word: this window's link, or why there is none. */
@@ -144,36 +146,81 @@ private fun StageDetail(state: GuiState, stage: Stage, send: (GuiIntent) -> Unit
         if (state.startupBusy) Text("Updating automatic startup…", color = muted)
       }
       Stage.Tunnel -> {
-        when (val tunnel = snapshot?.runtime?.state) {
-          null -> Text(Wording.CANT_TELL_TUNNEL, color = muted)
-          RuntimeState.Connected -> Text("The last successful poll is recent: the link is up.")
-          is RuntimeState.Failed -> Text(Wording.complaint(tunnel.complaint))
-          RuntimeState.Connecting -> snapshot.connectingWords?.let { words ->
-            Section("First-run credentials")
-            Wording.connecting(clock.format(snapshot.runtime.enteredAt), words).forEach { Text(it) }
-            Text(Wording.SETUP_WIZARD)
-          } ?: Text("No poll has succeeded yet since ${clock.format(snapshot.runtime.enteredAt)}.", color = muted)
-          RuntimeState.Disconnected -> Text(
-            "You took the link down. Disconnect is not Stop and not Access Level None: the Runtime keeps running " +
-              "and every Access Level is unchanged.",
-          )
+        if (snapshot != null && !snapshot.openaiConfigured) {
+          Text("OpenAI tunnel is not configured on this Gemini-only Runtime.", color = muted)
+        } else {
+          when (val tunnel = snapshot?.runtime?.state) {
+            null -> Text(Wording.CANT_TELL_TUNNEL, color = muted)
+            RuntimeState.Connected -> Text("The last successful poll is recent: the link is up.")
+            is RuntimeState.Failed -> Text(Wording.complaint(tunnel.complaint))
+            RuntimeState.Connecting -> snapshot.connectingWords?.let { words ->
+              Section("First-run credentials")
+              Wording.connecting(clock.format(snapshot.runtime.enteredAt), words).forEach { Text(it) }
+              Text(Wording.SETUP_WIZARD)
+            } ?: Text("No poll has succeeded yet since ${clock.format(snapshot.runtime.enteredAt)}.", color = muted)
+            RuntimeState.Disconnected -> Text(
+              "You took the link down. Disconnect is not Stop and not Access Level None: the Runtime keeps running " +
+                "and every Access Level is unchanged.",
+            )
+          }
+          if (snapshot != null) {
+            Text(Wording.DISCONNECT)
+            if (snapshot.runtime.state == RuntimeState.Disconnected)
+              Btn("Connect", { send(GuiIntent.ConnectTunnel) }, enabled = state.canConnect, icon = Res.drawable.link)
+            else Btn("Disconnect", { send(GuiIntent.DisconnectTunnel) }, enabled = state.canDisconnect, icon = Res.drawable.link_off)
+          }
+          // Whatever the link reads, restoring it would not show whether ChatGPT still has a connector.
+          Text(Wording.CONNECTED_CAVEAT, color = muted)
         }
-        if (snapshot != null) {
-          Text(Wording.DISCONNECT)
-          if (snapshot.runtime.state == RuntimeState.Disconnected)
-            Btn("Connect", { send(GuiIntent.ConnectTunnel) }, enabled = state.canConnect, icon = Res.drawable.link)
-          else Btn("Disconnect", { send(GuiIntent.DisconnectTunnel) }, enabled = state.canDisconnect, icon = Res.drawable.link_off)
-        }
-        // Whatever the link reads, restoring it would not show whether ChatGPT still has a connector.
-        Text(Wording.CONNECTED_CAVEAT, color = muted)
       }
       Stage.Connector -> when {
         snapshot == null -> Text(Wording.CANT_TELL_CONNECTOR, color = muted)
+        !snapshot.openaiConfigured -> Text("OpenAI connector is not configured on this Gemini-only Runtime.", color = muted)
         snapshot.connectorUnconfirmed -> {
           Wording.unconfirmed("I updated the connector").forEach { Text(it) }
           Btn("I updated the connector", { send(GuiIntent.AcknowledgeConnector) }, enabled = state.canAcknowledgeConnector)
         }
         else -> Text(Wording.CONNECTOR_CONFIRMED)
+      }
+      Stage.Gemini -> when {
+        snapshot == null -> Text("Can't tell until the Runtime is running.", color = muted)
+        !snapshot.gemini.configured -> Text(
+          "Gemini is not configured. Set gemini_socket and gemini_gateway_uid in config.toml and follow docs/GEMINI_GATEWAY.md.",
+          color = muted,
+        )
+        else -> {
+          val g = snapshot.gemini
+          Text("Listener: ${Wording.geminiListener(g.listener)} · A bound socket proves local readiness only.")
+          (g.listener as? GeminiListenerState.Failed)?.let { Text("Listener error: ${it.reason}") }
+          g.socketPath?.let { Text("Socket: $it", style = MaterialTheme.typography.bodySmall, color = muted) }
+          Text("Owner binding ID: ${g.bindingId ?: "unlinked"}", style = MaterialTheme.typography.bodySmall, color = muted)
+          Text(
+            "Last Gemini Root listing: ${g.lastRootListingAt?.let(clock::format) ?: "none"} · " +
+              "Last Gemini Operation: ${g.lastOperationAt?.let(clock::format) ?: "none"}",
+            style = MaterialTheme.typography.bodySmall, color = muted,
+          )
+          if (g.revocationPending) {
+            Text(Wording.GEMINI_UNLINKED)
+            Btn("Confirm external revocation", { send(GuiIntent.ConfirmGeminiRevocation) }, enabled = state.canConfirmGeminiRevocation)
+          }
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!g.enabled) {
+              Btn("Enable Gemini…", { send(GuiIntent.AskEnableGemini) }, enabled = state.canEnableGemini, primary = true)
+            } else {
+              Btn("Disable Gemini", { send(GuiIntent.DisableGemini) }, enabled = state.canDisableGemini)
+            }
+            if (g.bindingId != null || g.enabled) {
+              Btn("Unlink Gemini", { send(GuiIntent.UnlinkGemini) }, enabled = state.canUnlinkGemini)
+            }
+          }
+          Section("Gemini catalog")
+          if (g.catalogUnconfirmed) {
+            Text("Unconfirmed: refresh or recreate your custom app in Gemini web, then confirm below.")
+            Btn("I updated Gemini tools", { send(GuiIntent.AcknowledgeGeminiCatalog) }, enabled = state.canAcknowledgeGeminiCatalog)
+          } else {
+            Text(Wording.GEMINI_CATALOG_ACKNOWLEDGED, color = muted)
+          }
+        }
       }
     }
   }
